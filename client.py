@@ -29,6 +29,11 @@ from helpers.checksum import compute, compute_file, matches, running
 # Default uses 127.0.0.1, not "localhost": slow on Windows (IPv6 first).
 BASE_URL = os.environ.get("API_URL", "http://127.0.0.1:5000/api/v1")
 BLOCK = 1024 * 1024   # bytes read or written at a time while streaming
+# Every request gives up instead of hanging forever on a server that stopped
+# answering: (seconds to connect, seconds to wait for the next bytes). A
+# transfer may take as long as it needs while bytes keep moving.
+TIMEOUT = (10, 60)
+TRANSFER_TIMEOUT = (10, 300)
 
 # Where a key this client got by registering is kept: a small JSON file,
 # readable only by its owner, with one entry per API address (the format idea
@@ -149,7 +154,8 @@ class Client:
         # open file makes requests send it a block at a time.
         with open(path, "rb") as f:
             response = requests.post(f"{self.base_url}/objects", params=params, data=f,
-                                     headers=self._headers({"Content-Type": content_type}))
+                                     headers=self._headers({"Content-Type": content_type}),
+                                     timeout=TRANSFER_TIMEOUT)
         self._check(response)
         return response.json()
 
@@ -172,7 +178,7 @@ class Client:
             save_to = name
 
         with requests.get(f"{self.base_url}/objects/{object_id}", stream=True,
-                          headers=self._headers()) as response:
+                          headers=self._headers(), timeout=TRANSFER_TIMEOUT) as response:
             self._check(response)
             expected = response.headers.get("X-Checksum")
             length = response.headers.get("Content-Length")
@@ -203,7 +209,8 @@ class Client:
 
     def get_metadata(self, object_id: str) -> dict:
         """The object's metadata, without downloading it."""
-        response = requests.get(f"{self.base_url}/objects/{object_id}/metadata", headers=self._headers())
+        response = requests.get(f"{self.base_url}/objects/{object_id}/metadata", headers=self._headers(),
+                                timeout=TIMEOUT)
         self._check(response)
         return response.json()
 
@@ -211,13 +218,14 @@ class Client:
         """Add or change custom metadata (a None value removes that key).
         The stored data is not touched. Returns the updated metadata."""
         response = requests.patch(f"{self.base_url}/objects/{object_id}/metadata", json=updates,
-                                  headers=self._headers())
+                                  headers=self._headers(), timeout=TIMEOUT)
         self._check(response)
         return response.json()
 
     def delete(self, object_id: str) -> None:
         """Delete the object and every copy of it."""
-        response = requests.delete(f"{self.base_url}/objects/{object_id}", headers=self._headers())
+        response = requests.delete(f"{self.base_url}/objects/{object_id}", headers=self._headers(),
+                                   timeout=TIMEOUT)
         self._check(response)
 
     def list_objects(self, limit: int = None, offset: int = 0) -> list:
@@ -225,7 +233,8 @@ class Client:
         params = {"offset": offset}
         if limit is not None:
             params["limit"] = limit
-        response = requests.get(f"{self.base_url}/objects", params=params, headers=self._headers())
+        response = requests.get(f"{self.base_url}/objects", params=params, headers=self._headers(),
+                                timeout=TIMEOUT)
         self._check(response)
         return response.json()
 
@@ -235,7 +244,7 @@ class Client:
         The key is saved in the credentials file (unless save=False) and used
         from then on. Returns {client_id, api_key, message}."""
         response = requests.post(f"{self.base_url}/clients",
-                                 json={"client_id": client_id} if client_id else {})
+                                 json={"client_id": client_id} if client_id else {}, timeout=TIMEOUT)
         self._check(response)
         answer = response.json()
         self.client_id, self.api_key = answer["client_id"], answer["api_key"]
@@ -247,13 +256,13 @@ class Client:
         """Set which other clients may read one of our objects ([] stops
         sharing). Returns {object_id, owner, readers}."""
         response = requests.put(f"{self.base_url}/objects/{object_id}/readers", json={"readers": readers},
-                                headers=self._headers())
+                                headers=self._headers(), timeout=TIMEOUT)
         self._check(response)
         return response.json()
 
     def me(self) -> dict:
         """Who the server says we are, what we store, and our limits."""
-        response = requests.get(f"{self.base_url}/me", headers=self._headers())
+        response = requests.get(f"{self.base_url}/me", headers=self._headers(), timeout=TIMEOUT)
         self._check(response)
         return response.json()
 

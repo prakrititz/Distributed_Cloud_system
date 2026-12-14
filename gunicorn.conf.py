@@ -33,7 +33,7 @@ os.environ.setdefault("SERVICE_NAME", "controller")
 
 from config import MAX_TRANSFERS  # noqa: E402  (needs the path above)
 
-bind = f"{os.environ.get('HOST', '0.0.0.0')}:{os.environ.get('PORT', '5000')}"
+bind = f"{os.environ.get('HOST', '0.0.0.0')}:{os.environ.get('PORT', '5000')}"  # nosec B104: in a container; HOST narrows it
 workers = 1
 worker_class = "gthread"
 threads = int(os.environ.get("CONTROLLER_THREADS", MAX_TRANSFERS + 32))

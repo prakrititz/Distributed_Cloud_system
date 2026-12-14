@@ -6,8 +6,15 @@
 #
 # Which files go in is decided by Dockerfile.web.dockerignore.
 
-# nginx as a non-root user (uid 101), listening on 8080.
-FROM nginxinc/nginx-unprivileged:1.27-alpine
+# nginx as a non-root user (uid 101), listening on 8080. The mainline line:
+# nginx fixes security issues there first.
+FROM nginxinc/nginx-unprivileged:1.31-alpine
+
+# Security fixes released after the base image was built (the pipeline's
+# Trivy scan fails on any CRITICAL one that has a fix).
+USER root
+RUN apk upgrade --no-cache
+USER 101
 
 # Which build this is: shown at /web-version and in the page's footer, so a
 # refresh after a deployment shows the new version. scripts/build-images.sh
@@ -39,4 +46,4 @@ COPY web/static/ /usr/share/nginx/html/
 EXPOSE 8080
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
+    CMD ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]

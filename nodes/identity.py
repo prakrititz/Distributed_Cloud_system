@@ -106,6 +106,6 @@ def choose_identity(node_id: str, host: str, port: int, advertise_url: str = Non
         return node_id, advertise_url.rstrip("/")
     if container_name:
         return node_id, f"http://{container_name}:{port}"
-    if host in ("0.0.0.0", "", "::"):
+    if host in ("0.0.0.0", "", "::"):  # nosec B104: a comparison, not a bind
         host = own_ip()
     return node_id, f"http://{host}:{port}"
