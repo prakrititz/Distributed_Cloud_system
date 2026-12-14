@@ -23,7 +23,8 @@ orphan cleanup, persistent metadata, and a Docker Compose deployment.
 ```powershell
 git clone https://github.com/prakrititz/Distributed_Cloud_system
 cd Distributed_Cloud_system
-docker compose up --build -d                                   # 1 controller + 4 workers
+docker compose up --build -d                                   # 1 controller + 4 workers + the web page
+# open http://127.0.0.1:8000 and sign in with client1-dev-key (or admin-dev-key)
 curl.exe -H "Authorization: Bearer client1-dev-key" -F "file=@files/hello.txt" http://127.0.0.1:5000/api/v1/objects
 pip install -r requirements.txt
 python demo.py                                                 # every demonstration of the assignment

@@ -1,0 +1,42 @@
+# The WEB image: the browser page (web/static) served by nginx, which also
+# passes /api and /version through to the controller (web/nginx).
+#
+# Build from the project's top folder (docker compose does this for you):
+#     docker build -f Dockerfile.web -t object-store-web .
+#
+# Which files go in is decided by Dockerfile.web.dockerignore.
+
+# nginx as a non-root user (uid 101), listening on 8080.
+FROM nginxinc/nginx-unprivileged:1.27-alpine
+
+# Which build this is: shown at /web-version and in the page's footer, so a
+# refresh after a deployment shows the new version. The Jenkins pipeline
+# passes them (--build-arg); a build by hand says "dev".
+ARG APP_VERSION=dev
+ARG GIT_COMMIT=unknown
+ARG BUILD_NUMBER=
+ARG BUILD_DATE=
+
+# Settings (the nginx template uses every one of them, so each needs a value):
+#   CONTROLLER_URL   where the API is (a full name in Kubernetes, e.g.
+#                    http://controller.object-store.svc.cluster.local:5000:
+#                    nginx's resolver does not use the search domains)
+#   NGINX_ENTRYPOINT_LOCAL_RESOLVERS  makes the entrypoint read the DNS server
+#                    from /etc/resolv.conf, so the controller's name is looked
+#                    up again when its address changes
+ENV APP_VERSION=$APP_VERSION \
+    GIT_COMMIT=$GIT_COMMIT \
+    BUILD_NUMBER=$BUILD_NUMBER \
+    BUILD_DATE=$BUILD_DATE \
+    CONTROLLER_URL=http://controller:5000 \
+    NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1
+
+# The template becomes /etc/nginx/conf.d/default.conf when the container starts.
+COPY web/nginx/default.conf.template /etc/nginx/templates/default.conf.template
+COPY web/nginx/security-headers.conf /etc/nginx/snippets/security-headers.conf
+COPY web/static/ /usr/share/nginx/html/
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+    CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1

@@ -1,0 +1,83 @@
+# The web front end: serves the page (web/static) and passes the API through
+# to the controller, so the browser talks to one address only.
+#
+# A template: when the container starts, nginx's entrypoint replaces
+# ${CONTROLLER_URL}, ${APP_VERSION}, ... with the environment's values (all
+# have defaults in Dockerfile.web) and writes /etc/nginx/conf.d/default.conf.
+# nginx's own variables ($host, $uri, ...) are left alone.
+
+# One JSON object per request, like the controller's and the workers' logs,
+# so the ELK stack reads all three the same way (helpers/log.py).
+log_format objstore_json escape=json
+    '{"@timestamp":"$time_iso8601","level":"info","service":"web","version":"${APP_VERSION}",'
+    '"event":"http.request","message":"$request_method $uri $status",'
+    '"method":"$request_method","path":"$uri","status":$status,'
+    '"bytes_in":$request_length,"bytes_out":$body_bytes_sent,"duration_s":$request_time,'
+    '"upstream_s":"$upstream_response_time","remote_addr":"$remote_addr",'
+    '"forwarded_for":"$http_x_forwarded_for","user_agent":"$http_user_agent"}';
+
+server {
+    listen       8080;
+    server_name  _;
+    root         /usr/share/nginx/html;
+    server_tokens off;                     # do not tell the world the nginx version
+
+    access_log /dev/stdout objstore_json;
+
+    # Re-resolve the controller's name every 10 s instead of once at start, so
+    # a controller that is re-created (with a new address) is found again, and
+    # nginx starts even before the controller exists. NGINX_LOCAL_RESOLVERS is
+    # filled in from /etc/resolv.conf by the image's entrypoint.
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
+    set $controller ${CONTROLLER_URL};
+
+    # The page, its script and its style. "no-cache": the browser checks for a
+    # newer copy on every load, so a refresh after a deployment shows the new
+    # version at once (an unchanged file costs a 304, no download).
+    location / {
+        try_files $uri /index.html;
+        add_header Cache-Control "no-cache" always;
+        include snippets/security-headers.conf;
+    }
+
+    # The API, passed through as it is. Uploads are streamed to the controller
+    # as they arrive (no buffering here, no size limit: the controller
+    # enforces quotas), and downloads are streamed back the same way.
+    location /api/ {
+        proxy_pass $controller;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 0;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        include snippets/security-headers.conf;
+    }
+
+    # Which build of the controller runs (shown in the page's footer).
+    location = /version {
+        proxy_pass $controller;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        include snippets/security-headers.conf;
+    }
+
+    # Which build of this page runs.
+    location = /web-version {
+        default_type application/json;
+        add_header Cache-Control "no-store" always;
+        include snippets/security-headers.conf;
+        return 200 '{"service":"web","version":"${APP_VERSION}","commit":"${GIT_COMMIT}","build":"${BUILD_NUMBER}","built_at":"${BUILD_DATE}"}';
+    }
+
+    # For the container's health check and Kubernetes' probes.
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+}

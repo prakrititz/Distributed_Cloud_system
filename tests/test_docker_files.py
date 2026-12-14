@@ -92,7 +92,7 @@ class TestImageContents:
         assert allowed == {"client.py", "helpers", "requirements.txt"}
 
     @pytest.mark.parametrize("name", ["Dockerfile.controller.dockerignore", "Dockerfile.worker.dockerignore",
-                                      "Dockerfile.client.dockerignore"])
+                                      "Dockerfile.client.dockerignore", "Dockerfile.web.dockerignore"])
     def test_local_data_and_caches_never_get_into_an_image(self, name):
         allowed = allowlist(name)
         assert not {"data", ".git", ".venv", "tests", ".env"} & set(allowed)
@@ -193,10 +193,12 @@ class TestComposeFile:
         # the workers send to http://controller:5000 (Dockerfile.worker)
         assert re.search(r"^  controller:\s*$", compose, re.M)
 
-    def test_only_the_controller_publishes_a_port(self, compose):
-        worker_part = compose[compose.index("\n  worker:"):compose.index("\nnetworks:")]
+    def test_only_the_controller_and_the_web_page_publish_a_port(self, compose):
+        worker_part = compose[compose.index("\n  worker:"):compose.index("\n  web:")]
         assert "ports" not in worker_part and "published" not in worker_part
-        assert compose.count("ports:") == 1
+        clients_part = compose[compose.index("\n  client1:"):compose.index("\nnetworks:")]
+        assert "ports" not in clients_part
+        assert compose.count("ports:") == 2
 
     def test_the_data_lives_in_named_volumes(self, compose):
         assert "- worker-data:/data" in compose and "- controller-data:/meta" in compose
@@ -204,9 +206,9 @@ class TestComposeFile:
         assert "worker-data:" in tail and "controller-data:" in tail
 
     def test_all_images_are_built_from_this_folder(self, compose):
-        for name in ("Dockerfile.controller", "Dockerfile.worker", "Dockerfile.client"):
+        for name in ("Dockerfile.controller", "Dockerfile.worker", "Dockerfile.client", "Dockerfile.web"):
             assert f"dockerfile: {name}" in compose
-        assert compose.count("context: .") == 3
+        assert compose.count("context: .") == 4
 
     def test_two_clients_with_their_own_stable_ids(self, compose):
         assert "CLIENT_ID: client1" in compose and "CLIENT_ID: client2" in compose

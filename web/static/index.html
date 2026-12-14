@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>On Store</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <span class="name">On Store</span>
+      <span class="tagline">secure distributed object storage</span>
+    </div>
+    <div class="who" id="who" hidden>
+      <span id="who-name"></span>
+      <span id="who-role" class="badge"></span>
+      <button type="button" id="sign-out" class="ghost">Sign out</button>
+    </div>
+  </header>
+
+  <main>
+    <p id="loading" class="muted center">Connecting…</p>
+
+    <!-- signing in: with a key, or by registering for one -->
+    <section id="sign-in" class="card narrow" hidden>
+      <h1>Sign in</h1>
+      <p class="muted">Every file is cut into 1 MB chunks and each chunk is kept on two different
+        storage workers. Sign in with your API key to use your files.</p>
+      <form id="key-form" class="stack">
+        <label for="key-input">API key</label>
+        <input id="key-input" type="password" autocomplete="off" spellcheck="false" required>
+        <button type="submit">Sign in</button>
+      </form>
+      <div class="divider"><span>or get a key of your own</span></div>
+      <form id="register-form" class="stack">
+        <label for="register-name">Client name <span class="muted">(optional)</span></label>
+        <input id="register-name" maxlength="64" autocomplete="off" spellcheck="false"
+               placeholder="e.g. alice">
+        <button type="submit" class="secondary">Register</button>
+      </form>
+      <p id="sign-in-error" class="error" role="alert" hidden></p>
+    </section>
+
+    <!-- shown once, after registering -->
+    <section id="new-key" class="card notice" hidden>
+      <h2>Your API key</h2>
+      <p>This key is shown <strong>only once</strong>: the server keeps only its hash. Save it now.</p>
+      <div class="key-row">
+        <code id="new-key-value"></code>
+        <button type="button" id="copy-key" class="small">Copy</button>
+        <button type="button" id="dismiss-key" class="small ghost">I saved it</button>
+      </div>
+    </section>
+
+    <section id="app" hidden>
+      <nav class="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="files" class="active">Files</button>
+        <button type="button" role="tab" data-tab="activity">Activity</button>
+        <button type="button" role="tab" data-tab="cluster" id="cluster-tab" hidden>Cluster</button>
+      </nav>
+
+      <!-- files -->
+      <div id="tab-files" class="tab">
+        <div class="card">
+          <h2>Upload</h2>
+          <form id="upload-form" class="upload">
+            <input id="upload-file" type="file" required>
+            <textarea id="upload-metadata" rows="2" spellcheck="false"
+                      placeholder="Custom metadata, one key=value per line (optional)"></textarea>
+            <button type="submit" id="upload-button">Upload</button>
+          </form>
+          <div id="upload-progress" class="progress" hidden><div class="bar" id="upload-bar"></div></div>
+          <p id="upload-status" class="muted small-text"></p>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Files</h2>
+            <span id="file-count" class="muted"></span>
+            <span id="usage" class="muted"></span>
+            <button type="button" id="refresh-files" class="ghost small">Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Name</th><th class="num">Size</th><th>Type</th><th>Uploaded</th><th>Owner</th><th></th></tr>
+              </thead>
+              <tbody id="files-body"></tbody>
+            </table>
+          </div>
+          <p id="files-empty" class="muted center" hidden>No files yet. Upload one above.</p>
+        </div>
+      </div>
+
+      <!-- what this client did -->
+      <div id="tab-activity" class="tab" hidden>
+        <div class="card">
+          <div class="card-head">
+            <h2>Your activity</h2>
+            <button type="button" id="refresh-activity" class="ghost small">Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>When</th><th>Action</th><th>File</th><th class="num">Size</th><th>Detail</th></tr></thead>
+              <tbody id="activity-body"></tbody>
+            </table>
+          </div>
+          <p id="activity-empty" class="muted center" hidden>Nothing yet.</p>
+        </div>
+      </div>
+
+      <!-- admins: the workers, replication health, repair -->
+      <div id="tab-cluster" class="tab" hidden>
+        <div class="tiles">
+          <div class="tile"><span class="tile-value" id="t-workers">–</span><span class="tile-label">workers alive</span></div>
+          <div class="tile good"><span class="tile-value" id="t-healthy">–</span><span class="tile-label">chunks healthy</span></div>
+          <div class="tile warn"><span class="tile-value" id="t-under">–</span><span class="tile-label">under-replicated</span></div>
+          <div class="tile bad"><span class="tile-value" id="t-unavailable">–</span><span class="tile-label">unavailable</span></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Storage workers</h2>
+            <span id="auto-repair" class="muted"></span>
+            <button type="button" id="repair" class="small">Repair now</button>
+            <button type="button" id="cleanup" class="small secondary">Clean up orphans</button>
+          </div>
+          <div id="workers" class="workers"></div>
+          <p id="cluster-status" class="muted small-text"></p>
+        </div>
+        <div class="card">
+          <h2>Chunk cache</h2>
+          <p id="cache" class="muted"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- one file's details: its metadata, chunks and where each copy is -->
+    <dialog id="details">
+      <div class="dialog-head">
+        <h2 id="details-title"></h2>
+        <button type="button" id="details-close" class="ghost small" aria-label="Close">Close</button>
+      </div>
+      <div id="details-body"></div>
+    </dialog>
+
+    <div id="toast" role="status" aria-live="polite" hidden></div>
+  </main>
+
+  <footer>
+    <span id="version-web" class="version"></span>
+    <span class="sep">·</span>
+    <span id="version-controller" class="version"></span>
+  </footer>
+</body>
+</html>

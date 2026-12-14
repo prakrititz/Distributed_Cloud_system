@@ -1,5 +1,6 @@
-# The whole system: 1 controller + N workers on one private network, plus two
-# client containers you start when you need them.
+# The whole system: 1 controller + N workers on one private network, the web
+# page (http://127.0.0.1:8000), plus two client containers you start when you
+# need them.
 #
 #     docker compose up --build -d      start (builds the images the first time)
 #     docker compose ps                 what is running
@@ -19,6 +20,7 @@ x-settings:
   worker_capacity:    &worker_capacity    ${WORKER_CAPACITY:-5242880}  # bytes each worker may store (5 MB)
   worker_name:        &worker_name        ${WORKER_NAME:-worker}       # workers are called worker1, worker2, ...
   api_port:           &api_port           ${API_PORT:-5000}            # the API on this machine: http://127.0.0.1:5000
+  web_port:           &web_port           ${WEB_PORT:-8000}            # the web page on this machine: http://127.0.0.1:8000
   auto_repair_grace:  &auto_repair_grace  ${AUTO_REPAIR_GRACE:-30}     # seconds a worker may be down before repair starts (0: off)
   chunk_cache_mb:     &chunk_cache_mb     ${CHUNK_CACHE_MB:-64}        # MB of recently downloaded chunks the controller keeps in memory (0: off)
   # Authentication: one secret key per client, and who is an admin (repair,
@@ -33,8 +35,8 @@ x-settings:
 #
 # How it fits together:
 #   - "store" is a private network: containers reach each other by name
-#     (the workers and clients use http://controller:5000). Only the
-#     controller's port is published to this machine.
+#     (the workers, the web page and the clients use http://controller:5000).
+#     Only the controller's and the web page's ports are published.
 #   - There is ONE worker service started `workers` times. Docker names the
 #     containers object-store-worker-1, -2, ...; each one turns that number
 #     into its id (worker1, worker2, ...) and registers with the controller,
@@ -96,6 +98,20 @@ services:
       LOG_FORMAT: *log_format
     volumes:
       - worker-data:/data
+    networks: [store]
+
+  # The web page: nginx serves it and passes /api through to the controller.
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    image: object-store-web
+    environment:
+      CONTROLLER_URL: http://controller:5000
+    ports:
+      - target: 8080
+        published: *web_port
+    depends_on: [controller]
     networks: [store]
 
   client1:

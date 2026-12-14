@@ -1,0 +1,4 @@
+# What goes into the WEB image: only the page and the nginx settings.
+# Everything is excluded first, then let back in ("allowlist").
+*
+!web/

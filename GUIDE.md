@@ -103,6 +103,27 @@ What happened behind the scenes:
 
 ## 2. Use it
 
+### The web page
+
+Open **http://127.0.0.1:8000** and sign in with `client1-dev-key`, `client2-dev-key`
+or `admin-dev-key`, or register for a key of your own (shown once: save it).
+
+- **Files**: upload (with custom `key=value` metadata and a progress bar),
+  download, delete, and a file's details: its checksum, every chunk and the two
+  workers each copy is on, its custom metadata (add, change, remove), and whom
+  it is shared with.
+- **Activity**: what you uploaded, downloaded, changed and shared.
+- **Cluster** (admins): every worker alive or down, its space, chunks, version
+  and last heartbeat (refreshed every 3 s); chunks healthy, under-replicated and
+  unavailable; automatic repair; *Repair now* and *Clean up orphans*.
+- The footer shows which build of the page and of the controller run, so after
+  a deployment a refresh shows the new version.
+
+The page is static (`web/static`), served by nginx (`Dockerfile.web`), which
+also passes `/api` through to the controller with uploads and downloads
+streamed. Server data is only ever shown as text, never as HTML, and a
+Content-Security-Policy lets no other script run. `WEB_PORT` changes the port.
+
 ### a) The client on this machine
 
 ```powershell
