@@ -1,0 +1,24 @@
+# The store's settings (the same names as in config.py and docker-compose.yml).
+# The API keys are NOT here: they are in the Secret object-store-api-keys,
+# which is created from Vault (by Ansible), never from a file in git.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: object-store-config
+data:
+  # how objects are stored
+  CHUNK_SIZE: "1048576"              # 1 MB chunks
+  REPLICATION_FACTOR: "2"            # every chunk on 2 different workers
+  # failures
+  AUTO_REPAIR_GRACE: "30"            # a worker down this long (s) triggers a repair
+  # memory: recently downloaded chunks kept by the controller (MB)
+  CHUNK_CACHE_MB: "64"
+  # clients
+  ADMINS: "admin"
+  ALLOW_REGISTRATION: "1"
+  QUOTA_PER_CLIENT: "0"              # bytes per client, 0 = no limit
+  # logs: one JSON object per line, for Filebeat -> Logstash -> Elasticsearch
+  LOG_FORMAT: "json"
+  # requests reach the controller through two proxies (the ingress, then the
+  # web pods' nginx): take the client's address from X-Forwarded-For
+  PROXY_HOPS: "2"

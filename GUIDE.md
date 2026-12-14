@@ -415,6 +415,60 @@ except for its failure and integrity parts, which use `docker`.
 
 ---
 
+## 7b. Run it on Kubernetes (minikube)
+
+`k8s/` holds the whole store as plain manifests, applied with Kustomize
+(built into kubectl). Normally the Jenkins pipeline deploys it through Ansible;
+by hand:
+
+```bash
+minikube start --driver=docker --cpus=4 --memory=7g --cni=calico --addons=ingress,metrics-server
+kubectl apply -f k8s/namespace.yaml
+kubectl -n object-store create secret generic object-store-api-keys \
+    --from-literal=API_KEYS='client1=client1-dev-key,client2=client2-dev-key,admin=admin-dev-key'
+kubectl apply -k k8s/
+kubectl -n object-store get pods             # controller, web x2, worker-0 .. worker-3
+xdg-open http://$(minikube ip)/              # the web page, through the ingress
+```
+
+| Part | Kind | Why |
+|---|---|---|
+| controller | Deployment, 1 replica, `Recreate`, its own volume | its state is in memory and its metadata in SQLite: never two at once |
+| worker-0 .. 3 | StatefulSet, one volume each, headless Service `worker` | a worker keeps its name (its id in the store) and its chunks across restarts |
+| web | Deployment, 2 replicas, rolling update with `maxUnavailable: 0` | stateless: replaced with no downtime |
+| ingress | everything to web; nginx in web passes `/api` to the controller | one way in |
+
+Which version runs is the `newTag` in `k8s/kustomization.yaml` (one tag for
+all images); a new tag is what makes Kubernetes roll out a new version.
+
+**Security.**
+- The namespace enforces Pod Security *restricted*: every pod runs as a
+  non-root user, with a read-only root filesystem, no Linux capabilities and
+  the default seccomp profile.
+- Network policies (enforced by Calico) drop everything by default and then
+  allow only these paths:
+  - the ingress controller to web;
+  - web and the workers to the controller;
+  - the controller to the workers.
+
+  So the workers' keyless chunk endpoints are reachable by the controller alone.
+- The API keys are a Secret, never a file in git.
+
+**Behaviour checked on minikube.**
+
+| Event | Result |
+|---|---|
+| Rolling restart of web | 1,204 requests, 0 failed |
+| Rolling restart of all four workers | 3,582 requests, 0 failed |
+| A worker force-killed | 716 requests, 0 failed; it came back with the same name and disk |
+| A controller restart | the API was back after about 5 s, and every object was still there |
+
+```bash
+kubectl -n object-store delete pod worker-2              # a worker "fails": Kubernetes brings it back
+kubectl -n object-store rollout restart sts/worker       # replace every worker, one at a time
+kubectl -n object-store logs deploy/controller -f        # the JSON logs
+```
+
 ## 8. Run the tests
 
 ```powershell

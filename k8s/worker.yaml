@@ -1,0 +1,133 @@
+# The storage WORKERS: a StatefulSet, so that each one keeps
+#   - its NAME across restarts (worker-0, worker-1, ...), which is its id in
+#     the store: the controller knows which chunks worker-2 holds;
+#   - its own DISK (a PersistentVolumeClaim per pod, from volumeClaimTemplates):
+#     a restarted or rescheduled worker comes back with its chunks.
+# Each pod registers itself with the controller, giving the address the
+# headless Service below resolves for it: http://worker-2.worker:5000.
+#
+# Updates go one pod at a time (RollingUpdate), waiting minReadySeconds after
+# each, and at most one worker is ever down on purpose (the
+# PodDisruptionBudget). With every chunk on two different workers, a
+# download always finds the other copy meanwhile: no downtime, no data moved.
+apiVersion: v1
+kind: Service
+metadata:
+  name: worker
+  labels:
+    app.kubernetes.io/name: worker
+spec:
+  clusterIP: None                     # headless: one DNS name per pod
+  # a worker registers as soon as it listens, before its readiness probe has
+  # passed: its name must resolve from that moment on
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: worker
+  ports:
+    - name: http
+      port: 5000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: worker
+  labels:
+    app.kubernetes.io/name: worker
+    app.kubernetes.io/component: storage
+spec:
+  serviceName: worker
+  replicas: 4
+  podManagementPolicy: Parallel        # start (and stop) them all at once, not one by one
+  minReadySeconds: 10                  # a new worker sends a few heartbeats before the next one is replaced
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker
+        app.kubernetes.io/component: storage
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15   # it finishes running requests on SIGTERM (up to 5 s)
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001                   # its volume is writable by it
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: anshgupta0310/object-store-worker
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 5000
+          env:
+            # its id is its pod's name: worker-0, worker-1, ...
+            - name: NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: ADVERTISE_URL
+              value: http://$(NODE_ID).worker:5000
+            - name: CONTROLLER_URL
+              value: http://controller:5000
+            - name: CAPACITY
+              value: "536870912"         # 512 MB per worker
+            - name: LOG_FORMAT
+              valueFrom:
+                configMapKeyRef:
+                  name: object-store-config
+                  key: LOG_FORMAT
+          volumeMounts:
+            - name: data
+              mountPath: /data           # chunks in /data/<its id>
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet: {path: /internal/health, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /internal/health, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+---
+# Never take down more than one worker on purpose (node drains, upgrades).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: worker
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker

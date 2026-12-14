@@ -1,0 +1,78 @@
+# Who may talk to whom, enforced by Calico (minikube start --cni=calico).
+#
+#   outside --> ingress-nginx --> web :8080 --> controller :5000 <--> worker :5000
+#                                                        ^                |
+#                                                        +-- heartbeats --+
+#
+# Everything else that arrives at a pod of this namespace is dropped. Above
+# all, the workers' endpoints (which have no keys: store, read, delete any
+# chunk) can only be reached by the controller. Nothing outside the cluster,
+# and no other pod, can reach a worker or the controller directly.
+# (Probes from the node's kubelet are always allowed by Kubernetes.)
+
+# 1. By default nothing gets in.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+# 2. The web pods: only from the ingress controller.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-from-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: web
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - port: 8080
+---
+# 3. The controller: the API from the web pods, registration and heartbeats
+#    from the workers.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: controller-from-web-and-workers
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: controller
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: worker
+      ports:
+        - port: 5000
+---
+# 4. The workers: only the controller.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-from-controller
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: worker
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: controller
+      ports:
+        - port: 5000

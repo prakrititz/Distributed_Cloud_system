@@ -1,0 +1,115 @@
+# The CONTROLLER: the API, the metadata, placement, repair.
+#
+# ONE replica, replaced with "Recreate" (the old pod stops before the new one
+# starts): it keeps its state in memory and its metadata in a SQLite file on
+# a ReadWriteOnce volume, so two at once would be two controllers that do
+# not know about each other. A new version therefore means a few seconds
+# without the API; the workers keep their data, re-register by themselves,
+# and the web pods answer 502 meanwhile (they keep running).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: controller-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: controller
+  labels:
+    app.kubernetes.io/name: controller
+    app.kubernetes.io/component: api
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: controller
+        app.kubernetes.io/component: api
+    spec:
+      automountServiceAccountToken: false      # it never talks to Kubernetes
+      # gunicorn gets 30 s to let running transfers finish (gunicorn.conf.py)
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001                          # the metadata volume is writable by it
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: anshgupta0310/object-store-controller
+          imagePullPolicy: IfNotPresent         # every build has its own tag
+          ports:
+            - name: http
+              containerPort: 5000
+          envFrom:
+            - configMapRef:
+                name: object-store-config
+          env:
+            - name: API_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: object-store-api-keys
+                  key: API_KEYS
+          volumeMounts:
+            - name: data
+              mountPath: /meta
+            - name: tmp
+              mountPath: /tmp                   # the only other place it writes
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi                     # chunk cache (64 MB) + 32 transfers x 4 chunks
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: controller-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+# The workers register at http://controller:5000; the web pods use the full
+# name (nginx's resolver does not use the search domains).
+apiVersion: v1
+kind: Service
+metadata:
+  name: controller
+  labels:
+    app.kubernetes.io/name: controller
+spec:
+  selector:
+    app.kubernetes.io/name: controller
+  ports:
+    - name: http
+      port: 5000
+      targetPort: http

@@ -1,0 +1,14 @@
+# Everything of the store lives in this namespace.
+#
+# Pod Security "restricted" is ENFORCED: Kubernetes refuses any pod here that
+# could run as root, gain privileges, keep Linux capabilities or run without
+# the default seccomp profile. Every pod below is written to pass it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: object-store
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

@@ -1,0 +1,28 @@
+# The way in from outside: every request goes to the web pods, whose nginx
+# serves the page and passes /api on to the controller. On minikube it
+# answers at http://$(minikube ip)/ (the ingress addon).
+#
+# Transfers stream straight through: no size limit here (the controller
+# enforces quotas) and no buffering, in either direction.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: object-store
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+spec:
+  ingressClassName: nginx
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  name: http
