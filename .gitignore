@@ -38,3 +38,6 @@ downloads/
 .deploy/
 # reports written by the Jenkins pipeline and scripts/ci-test.sh
 reports/
+
+# the passwords Ansible writes for the log stack (ansible/roles/elk)
+elk/.env

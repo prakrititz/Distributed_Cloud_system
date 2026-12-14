@@ -1,0 +1,9 @@
+{
+  "policy": {
+    "_meta": {"description": "Object store logs: kept 7 days, then deleted (the disk of a laptop)"},
+    "phases": {
+      "hot": {"actions": {}},
+      "delete": {"min_age": "7d", "actions": {"delete": {}}}
+    }
+  }
+}

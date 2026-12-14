@@ -4,3 +4,9 @@
 # The clients and their API keys (name: key). The controller gets them as
 # API_KEYS through the Secret object-store-api-keys.
 object_store_api_keys: "{{ vault_object_store_api_keys }}"
+
+# The log stack (role elk).
+elk_elastic_password: "{{ vault_elastic_password }}"
+elk_kibana_system_password: "{{ vault_kibana_system_password }}"
+elk_logstash_writer_password: "{{ vault_logstash_writer_password }}"
+elk_kibana_encryption_key: "{{ vault_kibana_encryption_key }}"

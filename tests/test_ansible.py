@@ -78,7 +78,7 @@ def test_the_playbooks_use_roles_that_exist():
     for playbook in ("site.yml", "deploy.yml"):
         for role in roles_in(playbook):
             assert os.path.isdir(os.path.join(ROLES, role)), (playbook, role)
-    assert roles_in("site.yml") == ["common", "docker", "minikube", "object_store"]
+    assert roles_in("site.yml") == ["common", "docker", "minikube", "elk", "object_store"]
     assert roles_in("deploy.yml") == ["object_store"]
 
 

@@ -1,0 +1,132 @@
+# Filebeat on every node: reads the log files of the object store's pods
+# (only those, by file name), adds which pod, deployment and node each line
+# came from, and sends it to Logstash on the host (host.minikube.internal is
+# the host's address as seen from the cluster).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: filebeat
+---
+# Read-only: the pod names and labels to put on each line.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: object-store-filebeat
+rules:
+  - apiGroups: [""]
+    resources: [pods, namespaces, nodes]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: object-store-filebeat
+subjects:
+  - kind: ServiceAccount
+    name: filebeat
+    namespace: logging
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: object-store-filebeat
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: filebeat-config
+data:
+  filebeat.yml: |
+    filebeat.inputs:
+      - type: filestream
+        id: object-store-pods
+        # <pod>_<namespace>_<container>-<id>.log: the object store's pods only
+        paths:
+          - /var/log/containers/*_object-store_*.log
+        prospector.scanner.symlinks: true
+        parsers:
+          - container:
+              stream: all
+              format: auto
+        processors:
+          - add_kubernetes_metadata:
+              host: ${NODE_NAME}
+              matchers:
+                - logs_path:
+                    logs_path: /var/log/containers/
+
+    output.logstash:
+      hosts: ["${LOGSTASH_HOST}"]
+
+    logging.level: warning
+    logging.metrics.enabled: false
+    http.enabled: false
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: filebeat
+  labels:
+    app.kubernetes.io/name: filebeat
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: filebeat
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: filebeat
+    spec:
+      serviceAccountName: filebeat
+      terminationGracePeriodSeconds: 30
+      tolerations:
+        - operator: Exists
+          effect: NoSchedule
+      securityContext:
+        # the log files belong to root (mode 640); root is needed to read
+        # them, with no capabilities at all
+        runAsUser: 0
+        runAsGroup: 0
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: filebeat
+          image: docker.elastic.co/beats/filebeat
+          args: ["-c", "/etc/filebeat/filebeat.yml", "-e", "--strict.perms=false",
+                 "--path.data", "/var/lib/filebeat"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: LOGSTASH_HOST
+              value: host.minikube.internal:5044
+          resources:
+            requests: {cpu: 50m, memory: 100Mi}
+            limits: {cpu: 500m, memory: 300Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: config, mountPath: /etc/filebeat, readOnly: true}
+            - {name: varlogcontainers, mountPath: /var/log/containers, readOnly: true}
+            - {name: varlogpods, mountPath: /var/log/pods, readOnly: true}
+            # where it remembers how far it has read each file, kept across restarts
+            - {name: data, mountPath: /var/lib/filebeat}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          configMap:
+            name: filebeat-config
+        - name: varlogcontainers
+          hostPath: {path: /var/log/containers, type: Directory}
+        - name: varlogpods
+          hostPath: {path: /var/log/pods, type: Directory}
+        - name: data
+          hostPath: {path: /var/lib/filebeat-object-store, type: DirectoryOrCreate}
+        - name: tmp
+          emptyDir: {}

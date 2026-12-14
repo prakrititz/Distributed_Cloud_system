@@ -1,0 +1,19 @@
+# The log stack (elk/docker-compose.yml) on this machine, and Filebeat in the
+# cluster (k8s/logging/). The passwords come from group_vars (Ansible Vault).
+elk_repo_root: "{{ playbook_dir | dirname }}"
+elk_dir: "{{ elk_repo_root }}/elk"
+elk_filebeat_dir: "{{ elk_repo_root }}/k8s/logging"
+elk_elasticsearch_url: http://127.0.0.1:9200
+elk_kibana_url: http://127.0.0.1:5601
+
+# Logstash listens on minikube's network only: the host's address there.
+# Empty: read from Docker (the gateway of the network "minikube").
+elk_logstash_bind: ""
+elk_minikube_network: minikube
+
+# The store, to send a request through and check that its log line arrives.
+elk_store_url: http://192.168.49.2
+
+elk_kubectl_dirs:
+  - /usr/local/bin
+  - /snap/bin

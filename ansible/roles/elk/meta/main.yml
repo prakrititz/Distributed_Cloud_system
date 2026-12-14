@@ -1,0 +1,14 @@
+galaxy_info:
+  role_name: elk
+  author: Ansh Gupta
+  description: >-
+    Elasticsearch, Logstash and Kibana on this machine (Docker Compose), with
+    passwords, a write-only Logstash user, 7-day retention and the
+    dashboards; Filebeat in the cluster shipping the object store's logs
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions: [all]
+# Needs Docker and a running minikube (roles docker and minikube; site.yml runs them first).
+dependencies: []

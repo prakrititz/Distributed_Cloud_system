@@ -1,0 +1,205 @@
+# Runs as you (Docker via the docker group, the cluster via your kubeconfig).
+- name: Find the host's address on minikube's network
+  community.docker.docker_network_info:
+    name: "{{ elk_minikube_network }}"
+  register: elk_minikube_network_info
+  when: not elk_logstash_bind
+
+- name: Let Logstash listen on that address only
+  ansible.builtin.set_fact:
+    elk_logstash_address: "{{ elk_logstash_bind or elk_minikube_network_info.network.IPAM.Config[0].Gateway }}"
+
+- name: Write the passwords for docker compose (elk/.env, mode 600, not in git)
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ elk_dir }}/.env"
+    mode: "0600"
+  no_log: true
+
+- name: Start Elasticsearch
+  community.docker.docker_compose_v2:
+    project_src: "{{ elk_dir }}"
+    services: [elasticsearch]
+    state: present
+    wait: true
+    wait_timeout: 300
+
+- name: Wait until Elasticsearch answers
+  ansible.builtin.uri:
+    url: "{{ elk_elasticsearch_url }}/_cluster/health?wait_for_status=yellow&timeout=30s"
+    url_username: elastic
+    url_password: "{{ elk_elastic_password }}"
+    force_basic_auth: true
+  register: elk_health
+  until: elk_health.status == 200
+  retries: 30
+  delay: 5
+
+- name: Check whether Kibana's own user has its password
+  ansible.builtin.uri:
+    url: "{{ elk_elasticsearch_url }}/_security/_authenticate"
+    url_username: kibana_system
+    url_password: "{{ elk_kibana_system_password }}"
+    force_basic_auth: true
+    status_code: [200, 401]
+  register: elk_kibana_user
+
+- name: Give Kibana's own user its password
+  ansible.builtin.uri:
+    url: "{{ elk_elasticsearch_url }}/_security/user/kibana_system/_password"
+    method: POST
+    url_username: elastic
+    url_password: "{{ elk_elastic_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      password: "{{ elk_kibana_system_password }}"
+  when: elk_kibana_user.status == 401
+  changed_when: true
+  no_log: true
+
+# The three PUTs below send the same thing on every run; Elasticsearch keeps
+# the one copy, so nothing changes when nothing in the files changed.
+- name: Keep the logs 7 days (lifecycle policy objstore-7d)
+  ansible.builtin.uri:
+    url: "{{ elk_elasticsearch_url }}/_ilm/policy/objstore-7d"
+    method: PUT
+    url_username: elastic
+    url_password: "{{ elk_elastic_password }}"
+    force_basic_auth: true
+    body_format: json
+    body: "{{ lookup('ansible.builtin.file', elk_dir ~ '/elasticsearch/ilm-policy.json') | from_json }}"
+  changed_when: false
+
+- name: Map the log fields (index template objstore)
+  ansible.builtin.uri:
+    url: "{{ elk_elasticsearch_url }}/_index_template/objstore"
+    method: PUT
+    url_username: elastic
+    url_password: "{{ elk_elastic_password }}"
+    force_basic_auth: true
+    body_format: json
+    body: "{{ lookup('ansible.builtin.file', elk_dir ~ '/elasticsearch/index-template.json') | from_json }}"
+  changed_when: false
+
+- name: Create the role that may only write the store's logs
+  ansible.builtin.uri:
+    url: "{{ elk_elasticsearch_url }}/_security/role/objstore_logstash_writer"
+    method: PUT
+    url_username: elastic
+    url_password: "{{ elk_elastic_password }}"
+    force_basic_auth: true
+    body_format: json
+    body: "{{ lookup('ansible.builtin.file', elk_dir ~ '/elasticsearch/logstash-writer-role.json') | from_json }}"
+  changed_when: false
+
+- name: Create Logstash's user with that role alone
+  ansible.builtin.uri:
+    url: "{{ elk_elasticsearch_url }}/_security/user/logstash_writer"
+    method: POST
+    url_username: elastic
+    url_password: "{{ elk_elastic_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      password: "{{ elk_logstash_writer_password }}"
+      roles: [objstore_logstash_writer]
+      full_name: Logstash (object store logs)
+  register: elk_logstash_user
+  changed_when: elk_logstash_user.json.created | default(false)
+  no_log: true
+
+- name: Start Logstash and Kibana
+  community.docker.docker_compose_v2:
+    project_src: "{{ elk_dir }}"
+    state: present
+    wait: true
+    wait_timeout: 600
+
+- name: Wait until Kibana is available
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/status"
+    url_username: elastic
+    url_password: "{{ elk_elastic_password }}"
+    force_basic_auth: true
+  register: elk_kibana_status
+  until: >-
+    elk_kibana_status.status == 200
+    and (elk_kibana_status.json | default({})).status.overall.level | default('') == 'available'
+  retries: 60
+  delay: 5
+
+- name: Import the data view and the dashboards (elk/kibana/dashboards.ndjson)
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/saved_objects/_import?overwrite=true"
+    method: POST
+    url_username: elastic
+    url_password: "{{ elk_elastic_password }}"
+    force_basic_auth: true
+    headers:
+      kbn-xsrf: "true"
+    body_format: form-multipart
+    body:
+      file:
+        filename: "{{ elk_dir }}/kibana/dashboards.ndjson"
+        mime_type: application/ndjson
+  register: elk_import
+  failed_when: elk_import.status != 200 or not elk_import.json.success
+  changed_when: false
+
+- name: Open Kibana on the object store's logs
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/data_views/default"
+    method: POST
+    url_username: elastic
+    url_password: "{{ elk_elastic_password }}"
+    force_basic_auth: true
+    headers:
+      kbn-xsrf: "true"
+    body_format: json
+    body:
+      data_view_id: objstore
+      force: true
+  changed_when: false
+
+- name: Run Filebeat on every node of the cluster (k8s/logging)
+  kubernetes.core.k8s:
+    state: present
+    apply: true
+    definition: "{{ lookup('kubernetes.core.kustomize', dir=elk_filebeat_dir, opt_dirs=elk_kubectl_dirs) | from_yaml_all | list }}"
+    wait: true
+    wait_timeout: 300
+
+- name: Send a request through the store, to log a line
+  ansible.builtin.uri:
+    url: "{{ elk_store_url }}/version"
+  register: elk_probe
+  until: elk_probe.status == 200
+  retries: 10
+  delay: 3
+
+- name: Check that the store's logs reach Elasticsearch
+  ansible.builtin.uri:
+    url: "{{ elk_elasticsearch_url }}/objstore-*/_count"
+    method: POST
+    url_username: elastic
+    url_password: "{{ elk_elastic_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      query:
+        bool:
+          filter:
+            - term: {"app.event": "http.request"}
+            - range: {"@timestamp": {gte: "now-5m"}}
+  register: elk_recent
+  until: elk_recent.json.count | default(0) > 0
+  retries: 24
+  delay: 5
+
+- name: Done
+  ansible.builtin.debug:
+    msg: >-
+      Logs are flowing ({{ elk_recent.json.count }} requests in the last 5 minutes).
+      Kibana: {{ elk_kibana_url }} (user elastic; the password is vault_elastic_password),
+      dashboards "Object store: operations" and "Object store: security".

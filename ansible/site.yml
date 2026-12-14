@@ -21,6 +21,8 @@
       tags: [sudo, docker]
     - role: minikube
       tags: [minikube]
+    - role: elk
+      tags: [elk]
 
 - name: Deploy the object store
   hosts: local

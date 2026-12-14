@@ -1,0 +1,50 @@
+{
+  "_meta": {"description": "Object store logs from Logstash (elk/logstash/pipeline/objstore.conf)"},
+  "index_patterns": ["objstore-logs-*", "objstore-security-*"],
+  "priority": 200,
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0,
+      "index.lifecycle.name": "objstore-7d"
+    },
+    "mappings": {
+      "dynamic_templates": [
+        {"strings_as_keywords": {
+          "match_mapping_type": "string",
+          "mapping": {"type": "keyword", "ignore_above": 1024}
+        }}
+      ],
+      "properties": {
+        "@timestamp": {"type": "date"},
+        "message": {"type": "text"},
+        "tags": {"type": "keyword"},
+        "app": {
+          "properties": {
+            "event": {"type": "keyword"},
+            "level": {"type": "keyword"},
+            "service": {"type": "keyword"},
+            "version": {"type": "keyword"},
+            "security": {"type": "boolean"},
+            "status": {"type": "integer"},
+            "duration_ms": {"type": "float"},
+            "down_seconds": {"type": "float"},
+            "bytes": {"type": "long"},
+            "bytes_in": {"type": "long"},
+            "bytes_out": {"type": "long"},
+            "route": {"type": "keyword"},
+            "path": {"type": "keyword"},
+            "method": {"type": "keyword"},
+            "client": {"type": "keyword"},
+            "remote_addr": {"type": "keyword"},
+            "forwarded_for": {"type": "keyword"},
+            "upstream_s": {"type": "keyword"},
+            "reason": {"type": "keyword"},
+            "worker": {"type": "keyword"},
+            "node": {"type": "keyword"}
+          }
+        }
+      }
+    }
+  }
+}

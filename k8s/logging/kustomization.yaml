@@ -1,0 +1,24 @@
+# Filebeat: ships the object store's logs from every node of the cluster to
+# Logstash on the host (elk/). Applied by the Ansible role elk, or by hand:
+#
+#     kubectl apply -k k8s/logging/
+#
+# Its own namespace: Filebeat reads the node's log files (hostPath), which
+# the object-store namespace (Pod Security "restricted") rightly forbids.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: logging
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: object-store-logging
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - filebeat.yaml
+
+images:
+  - name: docker.elastic.co/beats/filebeat
+    newTag: "9.5.7"

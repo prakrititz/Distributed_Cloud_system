@@ -13,3 +13,11 @@ useDefault = true
 description = "documented example keys of the local Docker Compose setup"
 regexTarget = "secret"
 regexes = ['''^(client1|client2|admin)-dev-key$''']
+
+# A credential handed over by name, never by value: user:$VARIABLE (as in a
+# health check, curl -u elastic:$$ELASTIC_PASSWORD). The value itself lives in
+# Ansible Vault. A password written out in place of the variable still fails.
+[[allowlists]]
+description = "credentials given as an environment variable, not a value"
+regexTarget = "secret"
+regexes = ['''^[A-Za-z0-9_.-]+:\$+\{?[A-Z_][A-Z0-9_]*\}?$''']

@@ -187,15 +187,22 @@ def test_the_secret_scan_allows_only_the_documented_example_keys():
     tomllib = pytest.importorskip("tomllib")
     config = tomllib.loads(read(".gitleaks.toml"))
     assert config["extend"]["useDefault"] is True
-    (allow,) = config["allowlists"]
-    assert allow["regexTarget"] == "secret"
-    (pattern,) = allow["regexes"]
-    for documented in ("client1-dev-key", "client2-dev-key", "admin-dev-key"):
-        assert re.search(pattern, documented)
-    for real in ("sk_9fQ2xL7pW3mZ8vR1tY6uE4oI0aS5dF", "client1-dev-key-and-more", "x-client1-dev-key", "admin"):
-        assert not re.search(pattern, real), real
-    for key in ("paths", "commits", "stopwords"):
-        assert key not in allow, f"allowlist must not skip whole {key}"
+    allowlists = config["allowlists"]
+    for allow in allowlists:
+        assert allow["regexTarget"] == "secret"
+        for key in ("paths", "commits", "stopwords"):
+            assert key not in allow, f"allowlist must not skip whole {key}"
+    patterns = [p for allow in allowlists for p in allow["regexes"]]
+    assert len(patterns) == 2
+
+    def allowed(secret):
+        return any(re.search(p, secret) for p in patterns)
+    for documented in ("client1-dev-key", "client2-dev-key", "admin-dev-key",      # the Compose examples
+                       "elastic:$$ELASTIC_PASSWORD", "user:${TOKEN}", "elastic:$PW"):  # a variable, not a value
+        assert allowed(documented), documented
+    for real in ("sk_9fQ2xL7pW3mZ8vR1tY6uE4oI0aS5dF", "client1-dev-key-and-more", "x-client1-dev-key", "admin",
+                 "elastic:hunter2hunter2", "elastic:$weakpassword", "user:${TOKEN}extra"):
+        assert not allowed(real), real
 
 
 # --- scripts/ci-test.sh -----------------------------------------------------

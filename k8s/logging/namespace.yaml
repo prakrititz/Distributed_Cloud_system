@@ -1,0 +1,21 @@
+# Pod Security "privileged" is needed for one thing only: Filebeat mounts the
+# node's /var/log (hostPath), which "baseline" and "restricted" forbid. The
+# pod itself still drops every capability, cannot escalate, and mounts the
+# logs read-only (filebeat.yaml). Nothing else runs here.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: logging
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/warn: baseline
+    pod-security.kubernetes.io/audit: baseline
+---
+# Nothing needs to reach Filebeat: it only sends.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]

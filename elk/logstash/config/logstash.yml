@@ -1,0 +1,5 @@
+# Logstash's own settings; the pipeline is in ../pipeline/objstore.conf.
+api.http.host: 127.0.0.1         # the monitoring API stays inside the container
+xpack.monitoring.enabled: false
+log.level: warn
+config.reload.automatic: true      # a changed pipeline file is picked up without a restart

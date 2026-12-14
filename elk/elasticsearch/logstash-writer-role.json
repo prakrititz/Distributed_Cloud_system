@@ -1,0 +1,10 @@
+{
+  "cluster": ["monitor"],
+  "indices": [
+    {
+      "names": ["objstore-logs-*", "objstore-security-*"],
+      "privileges": ["create_index", "create_doc", "index", "auto_configure"]
+    }
+  ],
+  "metadata": {"description": "What Logstash needs to write the object store's logs, and nothing else"}
+}
