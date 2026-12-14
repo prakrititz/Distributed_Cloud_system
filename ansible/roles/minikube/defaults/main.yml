@@ -1,0 +1,16 @@
+# The cluster the store runs on. Calico enforces the NetworkPolicies; the
+# ingress addon is the way in; metrics-server feeds the autoscaler.
+# Changing cpus/memory needs `minikube delete` first: an existing cluster
+# keeps its size.
+minikube_driver: docker
+minikube_cpus: 4
+minikube_memory: 7g
+minikube_cni: calico
+minikube_addons:
+  - ingress
+  - metrics-server
+
+# Jenkins gets its own copy of the cluster credentials (it cannot read yours).
+# Skipped when Jenkins is not installed.
+minikube_jenkins_home: /var/lib/jenkins
+minikube_jenkins_user: jenkins

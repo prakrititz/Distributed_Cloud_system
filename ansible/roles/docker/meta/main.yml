@@ -1,0 +1,10 @@
+galaxy_info:
+  role_name: docker
+  author: Ansh Gupta
+  description: Docker Engine running, and the users (you and Jenkins) allowed to use it
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions: [all]
+dependencies: []

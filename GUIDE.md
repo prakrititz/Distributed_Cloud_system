@@ -418,8 +418,8 @@ except for its failure and integrity parts, which use `docker`.
 ## 7b. Run it on Kubernetes (minikube)
 
 `k8s/` holds the whole store as plain manifests, applied with Kustomize
-(built into kubectl). Normally the Jenkins pipeline deploys it through Ansible;
-by hand:
+(built into kubectl). Normally the Jenkins pipeline deploys it through Ansible
+(section 7c); by hand:
 
 ```bash
 minikube start --driver=docker --cpus=4 --memory=7g --cni=calico --addons=ingress,metrics-server
@@ -468,6 +468,27 @@ kubectl -n object-store delete pod worker-2              # a worker "fails": Kub
 kubectl -n object-store rollout restart sts/worker       # replace every worker, one at a time
 kubectl -n object-store logs deploy/controller -f        # the JSON logs
 ```
+
+## 7c. Set up the machine with Ansible
+
+`ansible/` sets up this machine. Everything runs on localhost.
+
+| Role | What it does |
+|---|---|
+| `common` (sudo) | base packages; the Python libraries for Ansible's Kubernetes and Vault modules; kubectl in `/usr/local/bin`, checked against its published SHA-256 |
+| `docker` (sudo) | Docker running; you and Jenkins in the `docker` group (Jenkins is restarted to pick it up) |
+| `minikube` | starts minikube if it is down (Calico, ingress, metrics-server); waits for the ingress controller; gives Jenkins its own kubeconfig (sudo) |
+
+```bash
+cd ansible
+ansible-galaxy collection install -r requirements.yml         # once
+ansible-playbook site.yml -K                                    # everything; -K asks for your sudo password
+ansible-playbook site.yml --skip-tags sudo                      # a machine already set up: no sudo needed
+```
+
+- Nothing that carries the cluster credentials is ever printed (`no_log`).
+- `ansible-lint` passes with the strictest profile (`production`;
+  `ansible/.ansible-lint`).
 
 ## 8. Run the tests
 

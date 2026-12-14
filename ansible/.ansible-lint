@@ -1,0 +1,2 @@
+# ansible-lint (run from ansible/): the strictest profile.
+profile: production

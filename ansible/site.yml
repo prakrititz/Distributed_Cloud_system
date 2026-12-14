@@ -1,0 +1,20 @@
+# Sets up this machine from scratch:
+#
+#     cd ansible
+#     ansible-playbook site.yml -K
+#
+# -K asks for your sudo password (packages, Docker, the kubeconfig for
+# Jenkins). Everything that needs sudo is tagged "sudo", so on a machine that
+# is already set up, --skip-tags sudo runs without it.
+- name: Prepare the host
+  hosts: local
+  gather_facts: true
+  roles:
+    - role: common
+      become: true
+      tags: [sudo, common]
+    - role: docker
+      become: true
+      tags: [sudo, docker]
+    - role: minikube
+      tags: [minikube]

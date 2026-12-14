@@ -1,0 +1,10 @@
+galaxy_info:
+  role_name: common
+  author: Ansh Gupta
+  description: Base packages, the Python libraries Ansible's Kubernetes and Vault modules need, and kubectl
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions: [all]
+dependencies: []

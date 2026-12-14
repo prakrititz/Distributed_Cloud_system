@@ -1,0 +1,15 @@
+# Packages every playbook here relies on. The python3-* libraries are what the
+# kubernetes.core and community.hashi_vault modules import.
+common_packages:
+  - git
+  - curl
+  - jq
+  - python3-kubernetes
+  - python3-hvac
+  - python3-yaml
+  - python3-jmespath
+
+# kubectl for every user, Jenkins included (the snap one is not on Jenkins'
+# PATH). Keep it at the cluster's Kubernetes version.
+common_kubectl_version: "1.37.0"
+common_kubectl_path: /usr/local/bin/kubectl

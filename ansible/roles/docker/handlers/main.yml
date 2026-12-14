@@ -1,0 +1,7 @@
+# A running process keeps the groups it started with: Jenkins sees the docker
+# group only after a restart.
+- name: Restart Jenkins
+  ansible.builtin.systemd_service:
+    name: jenkins
+    state: restarted
+  when: "'jenkins' in ansible_facts.getent_passwd"

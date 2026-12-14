@@ -1,0 +1,29 @@
+- name: Find the installed packages
+  ansible.builtin.package_facts:
+
+- name: Install Docker
+  ansible.builtin.apt:
+    name: "{{ docker_package }}"
+    state: present
+    update_cache: true
+  when:
+    - "'docker-ce' not in ansible_facts.packages"
+    - "'docker.io' not in ansible_facts.packages"
+
+- name: Start Docker now and on every boot
+  ansible.builtin.systemd_service:
+    name: docker
+    state: started
+    enabled: true
+
+- name: Find which of the docker users exist
+  ansible.builtin.getent:
+    database: passwd
+
+- name: Let the users run docker without sudo
+  ansible.builtin.user:
+    name: "{{ item }}"
+    groups: docker
+    append: true
+  loop: "{{ docker_users | select('in', ansible_facts.getent_passwd) | unique }}"
+  notify: Restart Jenkins

@@ -1,0 +1,78 @@
+# Runs as you, not root: minikube belongs to the user who created it.
+- name: Ask minikube whether the cluster is running
+  ansible.builtin.command: minikube status --output json
+  register: minikube_status
+  changed_when: false
+  failed_when: false
+
+- name: Start minikube
+  ansible.builtin.command: >-
+    minikube start
+    --driver={{ minikube_driver }}
+    --cpus={{ minikube_cpus }}
+    --memory={{ minikube_memory }}
+    --cni={{ minikube_cni }}
+    --addons={{ minikube_addons | join(',') }}
+  when: >-
+    minikube_status.rc != 0
+    or (minikube_status.stdout | from_json).APIServer | default('') != 'Running'
+  changed_when: true
+
+- name: List the addons
+  ansible.builtin.command: minikube addons list --output json
+  register: minikube_addon_list
+  changed_when: false
+
+- name: Enable the addons that are off
+  ansible.builtin.command: minikube addons enable {{ item }}
+  loop: "{{ minikube_addons }}"
+  when: (minikube_addon_list.stdout | from_json)[item].Status | default('') != 'enabled'
+  changed_when: true
+
+- name: Wait for the ingress controller
+  kubernetes.core.k8s_info:
+    kind: Pod
+    namespace: ingress-nginx
+    label_selectors:
+      - app.kubernetes.io/component=controller
+    wait: true
+    wait_condition:
+      type: Ready
+      status: "True"
+    wait_timeout: 300
+
+- name: Give Jenkins its own kubeconfig
+  tags: [sudo]
+  block:
+    - name: Check whether Jenkins is installed
+      ansible.builtin.stat:
+        path: "{{ minikube_jenkins_home }}"
+      register: minikube_jenkins
+
+    - name: Export the cluster credentials, certificates included
+      ansible.builtin.command: minikube kubectl -- config view --minify --flatten --context minikube
+      register: minikube_kubeconfig
+      changed_when: false
+      no_log: true
+      when: minikube_jenkins.stat.exists
+
+    - name: Create Jenkins' .kube directory
+      ansible.builtin.file:
+        path: "{{ minikube_jenkins_home }}/.kube"
+        state: directory
+        owner: "{{ minikube_jenkins_user }}"
+        group: "{{ minikube_jenkins_user }}"
+        mode: "0700"
+      become: true
+      when: minikube_jenkins.stat.exists
+
+    - name: Write Jenkins' kubeconfig
+      ansible.builtin.copy:
+        content: "{{ minikube_kubeconfig.stdout }}\n"
+        dest: "{{ minikube_jenkins_home }}/.kube/config"
+        owner: "{{ minikube_jenkins_user }}"
+        group: "{{ minikube_jenkins_user }}"
+        mode: "0600"
+      become: true
+      no_log: true
+      when: minikube_jenkins.stat.exists

@@ -1,0 +1,11 @@
+galaxy_info:
+  role_name: minikube
+  author: Ansh Gupta
+  description: A running minikube cluster with Calico, ingress and metrics-server, and a kubeconfig for Jenkins
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions: [all]
+# Needs Docker (the docker role); site.yml runs that role first.
+dependencies: []

@@ -1,0 +1,19 @@
+- name: Install the base packages
+  ansible.builtin.apt:
+    name: "{{ common_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Work out the CPU architecture name kubectl is published under
+  ansible.builtin.set_fact:
+    common_kubectl_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts['architecture']] | default(ansible_facts['architecture']) }}"
+
+- name: Install kubectl, checked against its published SHA-256, at version {{ common_kubectl_version }}
+  ansible.builtin.get_url:
+    url: "https://dl.k8s.io/release/v{{ common_kubectl_version }}/bin/linux/{{ common_kubectl_arch }}/kubectl"
+    checksum: "sha256:https://dl.k8s.io/release/v{{ common_kubectl_version }}/bin/linux/{{ common_kubectl_arch }}/kubectl.sha256"
+    dest: "{{ common_kubectl_path }}"
+    owner: root
+    group: root
+    mode: "0755"

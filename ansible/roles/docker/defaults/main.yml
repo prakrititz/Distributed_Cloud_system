@@ -1,0 +1,10 @@
+# Users who may run docker without sudo: you (so minikube's docker driver
+# works) and Jenkins (it builds and pushes the images). A user that does not
+# exist on this machine is skipped.
+docker_users:
+  - "{{ lookup('ansible.builtin.env', 'SUDO_USER') | default(lookup('ansible.builtin.env', 'USER'), true) }}"
+  - jenkins
+
+# Installed only when Docker is not there yet; a Docker Engine installed from
+# Docker's own repository (docker-ce) is left as it is.
+docker_package: docker.io
