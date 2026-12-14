@@ -11,6 +11,7 @@ copies per chunk are CHUNK_SIZE and REPLICATION_FACTOR (see config.py).
 """
 import functools
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -21,20 +22,33 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, Response, g, request, jsonify
 from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import (ADMINS, ALLOW_REGISTRATION, API_KEYS, AUTH_REQUIRED, AUTO_REPAIR_GRACE, CHUNK_CACHE_MB, CHUNK_SIZE,
                     HEARTBEAT_INTERVAL, MAX_TRANSFERS, MAX_TRANSFERS_PER_CLIENT, METADATA_PATH, NODE_ADDRESSES,
-                    ORPHAN_MIN_AGE, QUOTA_PER_CLIENT, RATE_BURST, RATE_PER_CLIENT, REGISTRATIONS_PER_MINUTE,
-                    REPLICATION_FACTOR)
+                    ORPHAN_MIN_AGE, PROXY_HOPS, QUOTA_PER_CLIENT, RATE_BURST, RATE_PER_CLIENT,
+                    REGISTRATIONS_PER_MINUTE, REPLICATION_FACTOR)
 from controller.access import CLIENT_ID_PATTERN, ClientRegistry, ClientSlots, KeyRing, RateLimiter
 from controller.activity import ActivityLog
 from controller.chunk_cache import ChunkCache
 from controller.distributor import DEFAULT_CONTENT_TYPE, Distributor
 from controller.metadata_store import store_from_setting
 from controller.remote_node import RemoteNode
+from helpers import version
 from helpers.errors import ChecksumMismatch, NodeUnavailable, QuotaExceeded
+from helpers.log import configure as configure_logging, install_access_log, log_event, security_event
+
+# Logs: one line per event on stdout, as text or (LOG_FORMAT=json, in the
+# images) as JSON for the ELK stack. See helpers/log.py.
+configure_logging("controller")
 
 app = Flask(__name__)
+if PROXY_HOPS:
+    # behind a proxy (the Kubernetes ingress): take the client's address from X-Forwarded-For
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=PROXY_HOPS, x_proto=PROXY_HOPS)
+# Every request is logged (health checks and heartbeats only at DEBUG). Set up
+# before authenticate() below, so refused requests are timed and logged too.
+install_access_log(app, quiet_paths=("/health", "/internal/workers/heartbeat"), who=lambda: g.get("client"))
 
 MAX_CLIENT_ID_LENGTH = 128
 
@@ -48,7 +62,7 @@ distributor = Distributor([RemoteNode(node_id, url) for node_id, url in NODE_ADD
                           chunk_size=CHUNK_SIZE, replication_factor=REPLICATION_FACTOR,
                           store=store_from_setting(METADATA_PATH),
                           cache=ChunkCache(CHUNK_CACHE_MB * 1024 * 1024))   # recently downloaded chunks
-auto_repair = {"enabled": False, "grace_seconds": AUTO_REPAIR_GRACE}   # switched on in __main__
+auto_repair = {"enabled": False, "grace_seconds": AUTO_REPAIR_GRACE}   # switched on by on_start()
 
 
 class TransferSlots:
@@ -136,6 +150,10 @@ def authenticate():
         return None
     client = keyring.identify(request.headers.get("Authorization"))
     if client is None:
+        # never log the key itself, only whether one was sent
+        security_event("auth.failed", f"{request.method} {request.path}: missing or wrong API key",
+                       reason="wrong key" if request.headers.get("Authorization") else "no key",
+                       method=request.method, path=request.path, remote_addr=request.remote_addr)
         discard_body()
         response, status = error("Missing or wrong API key: send 'Authorization: Bearer <your key>'", 401)
         response.headers["WWW-Authenticate"] = 'Bearer realm="object-store"'
@@ -143,6 +161,8 @@ def authenticate():
     g.client, g.admin = client, keyring.is_admin(client)
     allowed, wait = rate_limiter.allow(client)
     if not allowed:
+        security_event("auth.rate_limited", f"client '{client}' is over its request rate",
+                       client=client, path=request.path, remote_addr=request.remote_addr)
         discard_body()
         response, status = error(f"Too many requests from client '{client}': at most "
                                  f"{rate_limiter.rate} per second on average", 429)
@@ -156,6 +176,8 @@ def admin_only(view):
     @functools.wraps(view)
     def checked(*args, **kwargs):
         if keyring.enabled and not g.admin:
+            security_event("access.forbidden", f"client '{g.client}' tried an admin endpoint: {request.path}",
+                           client=g.client, path=request.path, remote_addr=request.remote_addr)
             return error("Only an admin may do this", 403)
         return view(*args, **kwargs)
     return checked
@@ -182,6 +204,8 @@ def find_object(object_id: str, change: bool = False):
     if meta is None or not may_read(meta):
         return None, error(f"No object with id '{object_id}'", 404)
     if change and not may_change(meta):
+        security_event("access.forbidden", f"client '{g.client}' tried to change object {object_id} it only reads",
+                       client=g.client, object_id=object_id, path=request.path, remote_addr=request.remote_addr)
         return None, error(f"Only the owner of object '{object_id}' may change, delete or share it", 403)
     return meta, None
 
@@ -193,7 +217,7 @@ def auto_repair_loop(grace: float, interval: float = HEARTBEAT_INTERVAL) -> None
         try:
             distributor.auto_repair_check(grace)
         except Exception as e:            # never let the thread die
-            print(f"[auto-repair] check failed: {e}")
+            log_event("auto_repair.error", f"check failed: {e}", level=logging.ERROR, exc_info=True)
         time.sleep(interval)
 
 
@@ -219,7 +243,8 @@ def handle_http_error(e):
 @app.errorhandler(Exception)
 def handle_unexpected_error(e):
     """Anything unexpected: log it, answer with JSON instead of an HTML page."""
-    app.logger.exception("Unhandled error")
+    log_event("http.error", f"unhandled error in {request.method} {request.path}: {type(e).__name__}: {e}",
+              level=logging.ERROR, exc_info=True, method=request.method, path=request.path)
     return error("Internal server error", 500)
 
 
@@ -357,6 +382,9 @@ def store_upload(fields, stream, filename: str, content_type: str):
     if keyring.enabled:
         # the uploader is who the key says, never who the request claims
         if client_id and client_id != g.client:
+            security_event("access.forbidden", f"client '{g.client}' tried to upload as '{client_id}'",
+                           client=g.client, claimed_client=client_id, path=request.path,
+                           remote_addr=request.remote_addr)
             return error(f"Your key belongs to client '{g.client}', not '{client_id}'", 403)
         client_id = g.client
         if quota_per_client and not g.admin:
@@ -497,8 +525,8 @@ def download_object(object_id):
             yield from chunks
             complete = True
         except Exception as e:
-            print(f"[download] '{meta.name}' (object_id={object_id}) stopped part-way: {e}; "
-                  "closing the connection")
+            log_event("download.interrupted", f"'{meta.name}' (object_id={object_id}) stopped part-way: {e}; "
+                      "closing the connection", level=logging.WARNING, object_id=object_id, client=downloader)
             raise
         finally:
             # also runs when the client went away part-way (the server then
@@ -620,6 +648,8 @@ def register_client():
         return error("Registration is off on this controller", 404)
     allowed, wait = registration_limiter.allow(request.remote_addr or "unknown")
     if not allowed:
+        security_event("auth.registration_limited", "too many registrations from one address",
+                       remote_addr=request.remote_addr)
         response, status = error("Too many registrations from this address. Try again later", 429)
         response.headers["Retry-After"] = str(max(1, math.ceil(wait)))
         return response, status
@@ -644,7 +674,8 @@ def register_client():
         key = keyring.registry.register(client_id, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     except ValueError:                                                # registered a moment ago by someone else
         return error(f"The client id '{client_id}' is taken; choose another", 409)
-    print(f"[controller] client {client_id} registered itself", flush=True)
+    log_event("client.registered", f"client {client_id} registered itself", client=client_id,
+              remote_addr=request.remote_addr)
     activity.record(client_id, "register", detail="registered and received an API key")
     return jsonify({
         "client_id": client_id,
@@ -709,7 +740,8 @@ def show_nodes():
         except NodeUnavailable:
             return down
         return {"node": n.node_id, "alive": True, "capacity": h["capacity"], "used": h["used"],
-                "free": h["free"], "chunks": h["chunks"], "heartbeat_age": distributor.heartbeat_age(n.node_id)}
+                "free": h["free"], "chunks": h["chunks"], "heartbeat_age": distributor.heartbeat_age(n.node_id),
+                "version": h.get("version")}
 
     nodes = list(distributor.nodes)
     if not nodes:
@@ -769,6 +801,14 @@ def health():
     return jsonify({"status": "ok"})
 
 
+@app.route("/version", methods=["GET"])
+def show_version():
+    """Which build is running: {service, version, commit, build, built_at}.
+    Needs no key. The web page shows it, so after a deployment a refresh
+    shows the new version."""
+    return jsonify(version.info("controller"))
+
+
 @app.route("/internal/workers/register", methods=["POST"])
 def register_worker():
     """A worker announces itself when it starts:
@@ -786,7 +826,10 @@ def register_worker():
         return error(problem, 400)
     worker_id = body["worker_id"].strip()
     is_new = distributor.register_node(RemoteNode(worker_id, url), *(body[f] for f in SPACE_FIELDS))
-    print(f"[controller] worker {worker_id} {'registered' if is_new else 're-registered'} at {url}", flush=True)
+    worker_version = body.get("version") if isinstance(body.get("version"), str) else None
+    log_event("worker.registered", f"worker {worker_id} {'registered' if is_new else 're-registered'} at {url}"
+              + (f" (version {worker_version[:64]})" if worker_version else ""),
+              worker=worker_id, url=url, new=is_new, worker_version=worker_version and worker_version[:64])
     return jsonify({"status": "registered", "worker_id": worker_id, "new": is_new}), 201 if is_new else 200
 
 
@@ -853,14 +896,29 @@ def repair():
         return error(str(e), 409)
 
 
+def on_start(server: str) -> None:
+    """Once the controller serves requests, whichever server runs it: start
+    automatic repair and say what is running. Called below for `python app.py`,
+    and by gunicorn.conf.py in the image."""
+    repairing = start_auto_repair()
+    metadata = os.path.abspath(METADATA_PATH) if METADATA_PATH else "in memory only"
+    log_event("service.start",
+              f"version {version.VERSION} (commit {version.COMMIT}) serving with {server}; metadata: {metadata}; "
+              + (f"automatic repair after a worker is down for {AUTO_REPAIR_GRACE} s" if repairing
+                 else "automatic repair off"),
+              server=server, commit=version.COMMIT, build=version.BUILD, metadata_path=metadata,
+              auto_repair_grace=AUTO_REPAIR_GRACE if repairing else 0)
+
+
 if __name__ == "__main__":
+    # Flask's own server, for running the controller by hand (also on Windows).
+    # The image runs it under gunicorn instead (gunicorn.conf.py): one process,
+    # many threads, and a graceful stop when Kubernetes replaces the pod.
     # use_reloader=False: the reloader would start a second process with its
     # own empty copy of the nodes, which is confusing while we're learning.
     # HOST=0.0.0.0 is needed inside a container, otherwise nothing outside it
     # can connect. Debug mode (the interactive debugger) is off unless DEBUG=1.
-    if start_auto_repair():
-        print(f"[controller] automatic repair on: after a worker is down for {AUTO_REPAIR_GRACE} s")
-    print(f"[controller] metadata: {os.path.abspath(METADATA_PATH) if METADATA_PATH else 'in memory only'}")
+    on_start("flask development server")
     app.run(host=os.environ.get("HOST", "127.0.0.1"),
             port=int(os.environ.get("PORT", "5000")),
             debug=os.environ.get("DEBUG") == "1",

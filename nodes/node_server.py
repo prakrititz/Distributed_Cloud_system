@@ -34,7 +34,9 @@ It is served by waitress, a production web server (not Flask's development
 server): it keeps connections open between requests (HTTP keep-alive), so
 the controller can reuse them, and answers with a fixed pool of threads.
 """
+import logging
 import os
+import signal
 import threading
 import time
 
@@ -45,8 +47,10 @@ from waitress.server import create_server
 from config import HEARTBEAT_INTERVAL as DEFAULT_HEARTBEAT_INTERVAL
 from config import CONTROLLER_URL as DEFAULT_CONTROLLER_URL
 from config import WORKER_THREADS
+from helpers import version
 from helpers.checksum import compute, verify
 from helpers.errors import ChunkCorrupt
+from helpers.log import configure as configure_logging, install_access_log, log_event, security_event
 from nodes import identity
 from nodes.node import ChunkStore
 
@@ -69,6 +73,11 @@ NODE_ID, ADVERTISE_URL = identity.choose_identity(
     container_name=identity.docker_container_name() if _requested_id == "auto" else None,
 )
 DATA_DIR = os.environ.get("DATA_DIR", "./data/{node_id}").replace("{node_id}", NODE_ID)
+
+# Logs: text lines starting with [worker2], or JSON (LOG_FORMAT=json) for the
+# ELK stack. Every request is logged, health checks only at DEBUG.
+configure_logging("worker", node=NODE_ID, text_prefix=NODE_ID)
+install_access_log(app, quiet_paths=("/internal/health",))
 
 store = ChunkStore(DATA_DIR, CAPACITY)
 
@@ -105,7 +114,7 @@ def put_chunk(chunk_id):
             f"{NODE_ID} has no space for {len(data)} bytes ({store.free_space()} free)",
             507,
         )
-    print(f"[{NODE_ID}] stored {chunk_id} ({len(data)} bytes)")
+    log_event("chunk.stored", f"stored {chunk_id} ({len(data)} bytes)", chunk_id=chunk_id, bytes=len(data))
     return jsonify({"chunk_id": chunk_id, "size": len(data)}), 201
 
 
@@ -127,7 +136,8 @@ def get_chunk(chunk_id):
     except KeyError:
         return error(f"{NODE_ID} has no chunk '{chunk_id}'", 404)
     except ChunkCorrupt as e:
-        print(f"[{NODE_ID}] CORRUPT chunk {chunk_id}: refusing to serve it")
+        security_event("chunk.corrupt", f"CORRUPT chunk {chunk_id}: refusing to serve it", chunk_id=chunk_id,
+                       worker=NODE_ID, detected_by="worker")
         return error(f"{NODE_ID}: {e}", 409)
 
     response = Response(data, mimetype="application/octet-stream")
@@ -166,7 +176,7 @@ def delete_chunk(chunk_id):
         store.delete(chunk_id)
     except ValueError as e:
         return error(str(e), 400)
-    print(f"[{NODE_ID}] deleted {chunk_id}")
+    log_event("chunk.deleted", f"deleted {chunk_id}", chunk_id=chunk_id)
     return "", 204
 
 
@@ -180,14 +190,22 @@ def list_chunks():
 
 @app.route("/internal/health", methods=["GET"])
 def health():
-    """Tell the distributor this node is alive and how much space it has."""
+    """Tell the distributor this node is alive, how much space it has and
+    which version of the code it runs."""
     return jsonify({
         "node_id": NODE_ID,
         "capacity": store.capacity,
         "used": store.used_space(),
         "free": store.free_space(),
         "chunks": store.chunk_count(),
+        "version": version.VERSION,
     })
+
+
+@app.route("/version", methods=["GET"])
+def show_version():
+    """Which build is running: {service, version, commit, build, built_at, node_id}."""
+    return jsonify({**version.info("worker"), "node_id": NODE_ID})
 
 
 def space_report() -> dict:
@@ -219,16 +237,19 @@ def send_heartbeats(stop: threading.Event = None) -> None:
         try:
             if not registered:
                 response = requests.post(base + "/internal/workers/register",
-                                         json={**space_report(), "url": ADVERTISE_URL}, timeout=(0.5, 2))
+                                         json={**space_report(), "url": ADVERTISE_URL, "version": version.VERSION},
+                                         timeout=(0.5, 2))
                 registered = response.status_code in (200, 201)
                 now_connected = registered
                 if registered:
-                    print(f"[{NODE_ID}] registered with {base} as {ADVERTISE_URL}")
+                    log_event("worker.registered", f"registered with {base} as {ADVERTISE_URL}",
+                              controller=base, url=ADVERTISE_URL)
             else:
                 response = requests.post(base + "/internal/workers/heartbeat", json=space_report(), timeout=(0.5, 2))
                 if response.status_code == 404:          # the controller does not know us (any more)
                     registered = False
-                    print(f"[{NODE_ID}] the controller does not know this worker; registering again")
+                    log_event("worker.reregistering", "the controller does not know this worker; registering again",
+                              level=logging.WARNING, controller=base)
                     continue
                 now_connected = response.status_code == 200
         except requests.RequestException:
@@ -237,20 +258,33 @@ def send_heartbeats(stop: threading.Event = None) -> None:
             # Anything else (a disk error while counting space, ...): say so and
             # try again next round. This thread must never die: without
             # heartbeats the controller counts a worker down that still works.
-            print(f"[{NODE_ID}] heartbeat failed: {type(e).__name__}: {e}; trying again", flush=True)
+            log_event("heartbeat.error", f"heartbeat failed: {type(e).__name__}: {e}; trying again",
+                      level=logging.ERROR, exc_info=True)
             now_connected = False
         if now_connected != connected:
             connected = now_connected
-            print(f"[{NODE_ID}] controller {base}: " + ("connected" if connected else "not reachable, retrying"))
+            log_event("controller.connected" if connected else "controller.unreachable",
+                      f"controller {base}: " + ("connected" if connected else "not reachable, retrying"),
+                      level=logging.INFO if connected else logging.WARNING, controller=base)
         if stop is not None:
             stop.wait(HEARTBEAT_INTERVAL)
         else:
             time.sleep(HEARTBEAT_INTERVAL)
 
 
+def stop_gracefully(signum, frame):
+    """SIGTERM (docker stop, Kubernetes replacing the pod): stop taking new
+    requests and let the ones running finish (waitress gives them up to 5 s)
+    instead of dying in the middle of writing a chunk. Chunks are written to a
+    temporary file and renamed, so even a hard kill never leaves half a chunk."""
+    log_event("service.stop", f"stopping (signal {signum}): finishing the requests in progress", signal=signum)
+    raise SystemExit(0)
+
+
 if __name__ == "__main__":
-    print(f"[{NODE_ID}] listening on {HOST}:{PORT} (reachable as {ADVERTISE_URL}), "
-          f"data in {DATA_DIR}, capacity {CAPACITY} bytes")
+    log_event("service.start", f"version {version.VERSION} (commit {version.COMMIT}) listening on {HOST}:{PORT} "
+              f"(reachable as {ADVERTISE_URL}), data in {DATA_DIR}, capacity {CAPACITY} bytes",
+              commit=version.COMMIT, build=version.BUILD, url=ADVERTISE_URL, data_dir=DATA_DIR, capacity=CAPACITY)
     # waitress, not app.run(): connections stay open for the controller to
     # reuse, and WORKER_THREADS requests are answered at once. A connection
     # idle for 120 s is closed (the controller then opens a new one).
@@ -260,5 +294,6 @@ if __name__ == "__main__":
     server = create_server(app, host=HOST, port=PORT, threads=WORKER_THREADS,
                            connection_limit=max(100, 4 * WORKER_THREADS), channel_timeout=120,
                            ident=NODE_ID)
+    signal.signal(signal.SIGTERM, stop_gracefully)
     threading.Thread(target=send_heartbeats, daemon=True).start()
     server.run()

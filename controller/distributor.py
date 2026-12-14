@@ -30,9 +30,11 @@ delete_chunk().
 """
 
 import io
+import logging
 import threading
 import time
 import uuid
+from time import perf_counter       # by name: tests may swap `time` for a fake clock
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from collections import Counter
@@ -44,6 +46,7 @@ from controller.chunk_cache import ChunkCache
 from controller.metadata_store import MemoryStore
 from helpers.checksum import compute, matches, running, verify
 from helpers.errors import ChecksumMismatch, ChunkCorrupt, NodeUnavailable, QuotaExceeded
+from helpers.log import log_event, security_event
 
 CHUNK_SIZE = 1024 * 1024    # 1 MB, as the project spec says
 REPLICATION_FACTOR = 2      # copies of every chunk, each on a different node
@@ -211,7 +214,7 @@ class Distributor:
             if meta.source_path:
                 self.paths[(meta.client_id, meta.source_path)] = meta.object_id
         if self.metadata:
-            print(f"[metadata] loaded {len(self.metadata)} object(s)")
+            log_event("metadata.loaded", f"loaded {len(self.metadata)} object(s)", objects=len(self.metadata))
 
         # Placement spreads copies over many different PAIRS of workers (see
         # _pick_nodes): how often each pair already holds a chunk together,
@@ -449,8 +452,8 @@ class Distributor:
             try:
                 node.delete_chunk(chunk_id)
             except NodeUnavailable:
-                print(f"[upload] warning: {node.node_id} went down, "
-                      f"copy of {chunk_id} left behind")
+                log_event("upload.rollback_incomplete", f"{node.node_id} went down, copy of {chunk_id} left behind",
+                          level=logging.WARNING, worker=node.node_id, chunk_id=chunk_id)
 
     @staticmethod
     def _duplicate_message(client_id: str, source_path: str, existing_id: str) -> str:
@@ -520,8 +523,10 @@ class Distributor:
         whole = running()   # checksum of the whole object, built up chunk by chunk
         received = 0        # bytes read so far
         counted = 0         # of those, bytes counted against the client's quota while arriving
-        print(f"[upload] '{name}': storing, {self.replication_factor} copies of every chunk, "
-              f"up to {self.parallel_chunks} chunks at once")
+        started = perf_counter()
+        log_event("upload.started", f"'{name}': storing, {self.replication_factor} copies of every chunk, "
+                  f"up to {self.parallel_chunks} chunks at once",
+                  object_id=object_id, name=name, client=client_id or None)
 
         # Two lists, two jobs. Both are filled while the chunks are stored.
         #
@@ -608,8 +613,10 @@ class Distributor:
             # away, a bad checksum, a bug), never leave copies behind that no
             # metadata points to. (Leaving the `with` above already waited for
             # every chunk still being stored, so `written` is complete.)
-            print(f"[upload] '{name}' failed ({type(e).__name__}: {e}); "
-                  f"rolling back {len(written)} copy/copies")
+            log_event("upload.failed", f"'{name}' failed ({type(e).__name__}: {e}); "
+                      f"rolling back {len(written)} copy/copies", level=logging.WARNING,
+                      object_id=object_id, name=name, client=client_id or None, reason=type(e).__name__,
+                      bytes=received, copies_rolled_back=len(written))
             with self._lock:
                 if self.metadata.get(object_id) is not None:   # registered, but the save failed
                     meta = self.metadata.pop(object_id)
@@ -626,7 +633,9 @@ class Distributor:
                     if self._pending[client_id] <= 0:
                         del self._pending[client_id]
 
-        print(f"[upload] done, '{name}': {received} bytes in {len(placed)} chunk(s) -> object_id={object_id}")
+        log_event("upload.done", f"'{name}': {received} bytes in {len(placed)} chunk(s) -> object_id={object_id}",
+                  object_id=object_id, name=name, client=client_id or None, bytes=received, chunks=len(placed),
+                  content_type=content_type, duration_ms=round((perf_counter() - started) * 1000, 1))
         return object_id
 
     def _store_chunk(self, object_id: str, index: int, chunk: bytes, planned: list,
@@ -674,7 +683,8 @@ class Distributor:
                     self._note_copies(final_ids)
 
         replica_ids = [n.node_id for n in targets]
-        print(f"[upload] chunk {index} ({size} bytes) -> {', '.join(replica_ids)}")
+        log_event("upload.chunk_stored", f"chunk {index} ({size} bytes) -> {', '.join(replica_ids)}",
+                  object_id=object_id, chunk_id=chunk_id, index=index, bytes=size, workers=replica_ids)
         return ChunkInfo(chunk_id, index, replica_ids, chunk_checksum, size)
 
     def _store_copy(self, node, chunk_id: str, chunk: bytes, chunk_checksum: str) -> bool:
@@ -719,7 +729,8 @@ class Distributor:
             self._reading[object_id] += 1        # its chunks now outlive a delete
         try:
             chunks = sorted(meta.chunks, key=lambda c: c.index)
-            print(f"[download] '{meta.name}' (object_id={object_id}): {len(chunks)} chunk(s)")
+            log_event("download.started", f"'{meta.name}' (object_id={object_id}): {len(chunks)} chunk(s)",
+                      object_id=object_id, name=meta.name, bytes=meta.size, chunks=len(chunks))
             for info in chunks:
                 self._need_live_copy(info, use_cache)
             first = self._fetch_chunk(chunks[0], use_cache) if chunks else b""
@@ -821,7 +832,8 @@ class Distributor:
         if use_cache:
             data = self.cache.get(info.chunk_id)
             if data is not None:
-                print(f"[download] chunk {info.index} <- cache")
+                log_event("download.chunk", f"chunk {info.index} <- cache", chunk_id=info.chunk_id,
+                          index=info.index, source="cache")
                 return data
         problems = []   # (node_id, what was wrong), for the error message
         # Nodes known to be down (from heartbeats) go last, so they are not
@@ -833,26 +845,32 @@ class Distributor:
                 data = node.get_chunk(info.chunk_id)
             except NodeUnavailable:
                 self._mark_down(node_id)
-                print(f"[download] chunk {info.index}: {node_id} is down, trying next copy")
+                log_event("download.copy_unavailable", f"chunk {info.index}: {node_id} is down, trying next copy",
+                          level=logging.WARNING, chunk_id=info.chunk_id, worker=node_id, reason="down")
                 problems.append((node_id, "down"))
                 continue
             except KeyError:
-                print(f"[download] chunk {info.index}: {node_id} lost the chunk, trying next copy")
+                log_event("download.copy_unavailable", f"chunk {info.index}: {node_id} lost the chunk, "
+                          "trying next copy", level=logging.WARNING, chunk_id=info.chunk_id, worker=node_id,
+                          reason="missing")
                 problems.append((node_id, "missing"))
                 continue
             except ChunkCorrupt as e:
                 # the node itself refused to serve it, or it was damaged on the wire
-                print(f"[download] chunk {info.index}: {e}, trying next copy")
+                security_event("chunk.corrupt", f"chunk {info.index}: {e}, trying next copy",
+                               chunk_id=info.chunk_id, worker=node_id, detected_by="worker")
                 problems.append((node_id, "corrupt"))
                 continue
 
             if not verify(data, info.checksum):
-                print(f"[download] chunk {info.index}: copy on {node_id} is CORRUPT "
-                      f"(checksum mismatch), trying next copy")
+                security_event("chunk.corrupt", f"chunk {info.index}: copy on {node_id} is CORRUPT "
+                               "(checksum mismatch), trying next copy", chunk_id=info.chunk_id, worker=node_id,
+                               detected_by="controller")
                 problems.append((node_id, "corrupt"))
                 continue
 
-            print(f"[download] chunk {info.index} <- {node_id}")
+            log_event("download.chunk", f"chunk {info.index} <- {node_id}", chunk_id=info.chunk_id,
+                      index=info.index, source="worker", worker=node_id)
             self._cache_chunk(info, data)
             return data
 
@@ -960,8 +978,10 @@ class Distributor:
             self._save(removed=[object_id])
             if self._reading[object_id] > 0:
                 self._deleted_while_read[object_id] = meta
-                print(f"[delete] '{meta.name}' (object_id={object_id}) removed; its copies go when "
-                      f"the {self._reading[object_id]} download(s) in progress finish")
+                log_event("object.deleted", f"'{meta.name}' (object_id={object_id}) removed; its copies go when "
+                          f"the {self._reading[object_id]} download(s) in progress finish",
+                          object_id=object_id, name=meta.name, client=meta.client_id or None, bytes=meta.size,
+                          deferred=True)
                 return []
         return self._delete_copies(meta)
 
@@ -978,8 +998,10 @@ class Distributor:
                 except NodeUnavailable:
                     left_behind.append((node_id, info.chunk_id))
 
-        print(f"[delete] '{meta.name}' (object_id={meta.object_id}) removed"
-              + (f"; {len(left_behind)} copy/copies left on unreachable nodes" if left_behind else ""))
+        log_event("object.deleted", f"'{meta.name}' (object_id={meta.object_id}) removed"
+                  + (f"; {len(left_behind)} copy/copies left on unreachable nodes" if left_behind else ""),
+                  object_id=meta.object_id, name=meta.name, client=meta.client_id or None, bytes=meta.size,
+                  copies_left_behind=len(left_behind))
         return left_behind
 
     # ------------------------------------------------------------------
@@ -1090,9 +1112,12 @@ class Distributor:
                     result["chunks_checked"] += 1
                     outcome = self._repair_chunk(meta, info, result, unreachable)
                     result[outcome] += 1
-            print(f"[repair] checked {result['chunks_checked']} chunk(s): "
-                  f"{result['repaired']} repaired, {result['partial']} partial, "
-                  f"{result['unrecoverable']} unrecoverable, {result['copies_created']} copy/copies created")
+            log_event("repair.done", f"checked {result['chunks_checked']} chunk(s): "
+                      f"{result['repaired']} repaired, {result['partial']} partial, "
+                      f"{result['unrecoverable']} unrecoverable, {result['copies_created']} copy/copies created",
+                      level=logging.ERROR if result["unrecoverable"] else logging.INFO,
+                      **{k: result[k] for k in ("chunks_checked", "healthy", "repaired", "partial",
+                                                "unrecoverable", "copies_created")})
             return result
         finally:
             self._repair_lock.release()
@@ -1111,7 +1136,8 @@ class Distributor:
 
         if not good:
             detail["outcome"] = "unrecoverable"
-            print(f"[repair] chunk {info.chunk_id}: NO good copy left, cannot rebuild")
+            log_event("repair.chunk_unrecoverable", f"chunk {info.chunk_id}: NO good copy left, cannot rebuild",
+                      level=logging.ERROR, object_id=meta.object_id, chunk_id=info.chunk_id)
             return "unrecoverable"
 
         # Read the chunk from a good copy and check it again against the
@@ -1200,8 +1226,10 @@ class Distributor:
         result["copies_created"] += len(added)
         complete = len(good) + len(added) >= self.replication_factor
         detail["outcome"] = "repaired" if complete else "partial"
-        print(f"[repair] chunk {info.chunk_id}: now on {', '.join(info.replicas)}"
-              + ("" if complete else " (still short of copies: not enough live nodes with room)"))
+        log_event("repair.chunk_repaired", f"chunk {info.chunk_id}: now on {', '.join(info.replicas)}"
+                  + ("" if complete else " (still short of copies: not enough live nodes with room)"),
+                  level=logging.INFO if complete else logging.WARNING, object_id=meta.object_id,
+                  chunk_id=info.chunk_id, workers=list(info.replicas), added=added, complete=complete)
         return detail["outcome"]
 
     # ------------------------------------------------------------------
@@ -1287,8 +1315,9 @@ class Distributor:
             info.replicas = new
             self._save(chunks=[info])
         self._note_copies(info.replicas)
-        print(f"[cleanup] chunk {chunk_id} had only {len(good)} good copy/copies: "
-              f"kept the intact copy on {node.node_id} instead of deleting it")
+        log_event("cleanup.chunk_adopted", f"chunk {chunk_id} had only {len(good)} good copy/copies: "
+                  f"kept the intact copy on {node.node_id} instead of deleting it",
+                  chunk_id=chunk_id, worker=node.node_id)
         return True
 
     def cleanup_orphans(self, min_age: float = 60.0) -> dict:
@@ -1338,8 +1367,10 @@ class Distributor:
                     except NodeUnavailable:
                         result["unreachable"].append(node.node_id)
                         break
-            print(f"[cleanup] deleted {len(result['deleted'])} orphaned chunk(s), "
-                  f"adopted {len(result['adopted'])}, kept {len(result['kept_young'])} recent one(s)")
+            log_event("cleanup.done", f"deleted {len(result['deleted'])} orphaned chunk(s), "
+                      f"adopted {len(result['adopted'])}, kept {len(result['kept_young'])} recent one(s)",
+                      deleted=len(result["deleted"]), adopted=len(result["adopted"]),
+                      kept_young=len(result["kept_young"]))
             return result
         finally:
             self._repair_lock.release()
@@ -1362,9 +1393,15 @@ class Distributor:
         for node in list(self.nodes):
             alive, _ = self._cached_state(node)
             if alive:
-                self._down_since.pop(node.node_id, None)
+                was_down = self._down_since.pop(node.node_id, None)
                 self._repaired_for.discard(node.node_id)
+                if was_down is not None:
+                    log_event("worker.up", f"{node.node_id} is back after {now - was_down:.0f} s",
+                              worker=node.node_id, down_seconds=round(now - was_down, 1))
                 continue
+            if node.node_id not in self._down_since:
+                log_event("worker.down", f"{node.node_id} is down (no heartbeat, or a request to it failed)",
+                          level=logging.WARNING, worker=node.node_id)
             since = self._down_since.setdefault(node.node_id, now)
             if now - since >= grace and node.node_id not in self._repaired_for:
                 overdue.append(node.node_id)
@@ -1384,6 +1421,8 @@ class Distributor:
             "because_down": overdue,
             **{k: result[k] for k in ("chunks_checked", "repaired", "partial", "unrecoverable", "copies_created")},
         }
-        print(f"[auto-repair] {', '.join(overdue)} down for {grace:g}s or more: "
-              f"{result['repaired']} chunk(s) repaired, {result['copies_created']} copy/copies created")
+        log_event("auto_repair.ran", f"{', '.join(overdue)} down for {grace:g}s or more: "
+                  f"{result['repaired']} chunk(s) repaired, {result['copies_created']} copy/copies created",
+                  workers=overdue, grace_seconds=grace, repaired=result["repaired"],
+                  copies_created=result["copies_created"], unrecoverable=result["unrecoverable"])
         return result

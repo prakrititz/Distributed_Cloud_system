@@ -28,6 +28,7 @@ x-settings:
   admins:             &admins             ${ADMINS:-admin}
   quota_per_client:   &quota_per_client   ${QUOTA_PER_CLIENT:-0}       # bytes each client may store (0: no limit)
   allow_registration: &allow_registration ${ALLOW_REGISTRATION:-1}     # new clients may register themselves (0: no)
+  log_format:         &log_format         ${LOG_FORMAT:-text}          # text (easy to read) or json (for the ELK stack)
 # -------------------------------------------------------------------------
 #
 # How it fits together:
@@ -74,6 +75,7 @@ services:
       ADMINS: *admins
       QUOTA_PER_CLIENT: *quota_per_client
       ALLOW_REGISTRATION: *allow_registration
+      LOG_FORMAT: *log_format
     ports:
       - target: 5000
         published: *api_port
@@ -91,6 +93,7 @@ services:
     environment:
       CAPACITY: *worker_capacity
       WORKER_NAME: *worker_name
+      LOG_FORMAT: *log_format
     volumes:
       - worker-data:/data
     networks: [store]

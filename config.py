@@ -114,6 +114,13 @@ RATE_PER_CLIENT = _int_setting("RATE_PER_CLIENT", 20, minimum=0)
 RATE_BURST = _int_setting("RATE_BURST", 40)
 QUOTA_PER_CLIENT = _int_setting("QUOTA_PER_CLIENT", 0, minimum=0)
 
+# Proxies in front of the controller that add X-Forwarded-For (in Kubernetes:
+# the ingress controller, so PROXY_HOPS=1). With it, the client's own address
+# is what the registration limit counts and what the logs show, instead of the
+# proxy's. 0 (the default) trusts no such header: without a proxy, anyone
+# could send one and pretend to be someone else.
+PROXY_HOPS = _int_setting("PROXY_HOPS", 0, minimum=0)
+
 # Where the controller saves its metadata, so a restart keeps every object:
 # a SQLite database file (a path ending in .json uses the older JSON file
 # instead). Empty ("") keeps it only in memory.

@@ -7,9 +7,12 @@ Kept in the metadata store when it can keep it (SQLite: survives a restart),
 otherwise in memory. At most `keep` entries per client are kept: the oldest
 go first.
 """
+import logging
 import threading
 import time
 from collections import defaultdict, deque
+
+from helpers.log import log_event
 
 ACTIONS = ("register", "upload", "download", "delete", "metadata", "share")
 
@@ -40,7 +43,8 @@ class ActivityLog:
                 with self._lock:
                     self._memory[client_id].append(entry)
         except Exception as e:
-            print(f"[activity] could not record {action} by {client_id}: {e}", flush=True)
+            log_event("activity.error", f"could not record {action} by {client_id}: {e}", level=logging.WARNING,
+                      client=client_id, action=action)
 
     def recent(self, client_id: str, limit: int = 50) -> list:
         """The client's latest entries, newest first."""

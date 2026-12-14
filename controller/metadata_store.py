@@ -37,6 +37,8 @@ import sqlite3
 import threading
 from dataclasses import asdict
 
+from helpers.log import log_event
+
 FORMAT_VERSION = 1
 
 
@@ -387,7 +389,8 @@ class SqliteStore:
         self.save(objects)
         with self._lock:
             self._db.execute("INSERT OR REPLACE INTO info (key, value) VALUES ('imported_from', ?)", (json_path,))
-        print(f"[metadata] imported {len(objects)} object(s) from {json_path} into {self.path}")
+        log_event("metadata.imported", f"imported {len(objects)} object(s) from {json_path} into {self.path}",
+                  objects=len(objects), source=json_path)
 
 
 def store_from_setting(path: str):

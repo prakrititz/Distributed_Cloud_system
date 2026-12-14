@@ -286,6 +286,7 @@ $env:REPLICATION_FACTOR=3; docker compose up -d      # 3 copies of every chunk (
 $env:WORKER_CAPACITY=20000000; docker compose up -d  # 20 MB per worker
 $env:AUTO_REPAIR_GRACE=0; docker compose up -d       # automatic repair off
 $env:CHUNK_CACHE_MB=256; docker compose up -d        # a bigger chunk cache (0: off)
+$env:LOG_FORMAT="json"; docker compose up -d         # JSON log lines, as in Kubernetes (default: text)
 Remove-Item Env:WORKERS                              # back to the default
 ```
 
@@ -295,6 +296,32 @@ Notes:
 - A new chunk size applies to new uploads; old objects keep their chunks.
 - A higher replication factor applies to new uploads, and `POST /api/v1/repair` adds the missing copies to old ones.
 - Fewer workers: the removed ones count as down, and automatic repair moves their chunks.
+
+### Logs and versions
+
+Every program logs one line per event to its output (`docker compose logs -f controller`):
+uploads, downloads, every chunk placed, workers going down and coming back,
+repairs, and every request with its route, status and time. With
+`LOG_FORMAT=json` (the images' default; the compose file sets `text`) each
+line is a JSON object for the ELK stack, e.g.
+
+```json
+{"@timestamp": "2026-12-14T17:35:49.287Z", "level": "warning", "service": "controller", "version": "dev",
+ "event": "auth.failed", "message": "GET /api/v1/objects: missing or wrong API key", "security": true,
+ "reason": "wrong key", "path": "/api/v1/objects", "remote_addr": "127.0.0.1"}
+```
+
+Security events (`auth.failed`, `auth.rate_limited`, `auth.registration_limited`,
+`access.forbidden`, `chunk.corrupt`) carry `"security": true`. Keys are never
+logged. `LOG_LEVEL=DEBUG` adds the requests of health checks and heartbeats.
+
+`GET /version` (controller, no key needed) and `GET /version` on each worker
+say which build runs; `GET /api/v1/nodes` lists every worker's version, so a
+rolling update can be watched worker by worker.
+
+In its image the controller is served by gunicorn (`gunicorn.conf.py`: one
+process, many threads, a graceful stop); `python app.py` is still the way to
+run it by hand.
 
 ---
 

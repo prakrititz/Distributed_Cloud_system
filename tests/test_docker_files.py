@@ -245,7 +245,9 @@ class TestDockerfiles:
         assert text.index("chown app:app /data") < text.index("VOLUME"), "the volume must start out writable by the user"
 
     def test_start_commands(self):
-        assert 'CMD ["python", "app.py"]' in read("Dockerfile.controller")
+        # the controller under gunicorn: one process (its state is in memory), a graceful stop
+        assert 'CMD ["gunicorn", "-c", "gunicorn.conf.py", "app:app"]' in read("Dockerfile.controller")
+        assert "!gunicorn.conf.py" in read("Dockerfile.controller.dockerignore")
         assert 'CMD ["python", "-m", "nodes.node_server"]' in read("Dockerfile.worker")
         assert 'ENTRYPOINT ["python", "/app/client.py"]' in read("Dockerfile.client")
 

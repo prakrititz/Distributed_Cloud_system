@@ -6,6 +6,7 @@
 # the controller runs app.py, which uses controller/, helpers/ and config.py
 !app.py
 !config.py
+!gunicorn.conf.py
 !controller/
 !helpers/
 
