@@ -32,4 +32,17 @@ RUN useradd --create-home --uid 10001 app \
 USER app
 WORKDIR /downloads
 
+# Which build this is (helpers/version.py): GET /version and every JSON log
+# line show it. scripts/build-images.sh passes them (the Jenkins pipeline
+# uses it); a plain `docker build` says "dev". Declared last, so a new build
+# number reuses every layer above from the cache.
+ARG APP_VERSION=dev
+ARG GIT_COMMIT=unknown
+ARG BUILD_NUMBER=
+ARG BUILD_DATE=
+ENV APP_VERSION=$APP_VERSION \
+    GIT_COMMIT=$GIT_COMMIT \
+    BUILD_NUMBER=$BUILD_NUMBER \
+    BUILD_DATE=$BUILD_DATE
+
 ENTRYPOINT ["python", "/app/client.py"]

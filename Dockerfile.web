@@ -10,8 +10,8 @@
 FROM nginxinc/nginx-unprivileged:1.27-alpine
 
 # Which build this is: shown at /web-version and in the page's footer, so a
-# refresh after a deployment shows the new version. The Jenkins pipeline
-# passes them (--build-arg); a build by hand says "dev".
+# refresh after a deployment shows the new version. scripts/build-images.sh
+# passes them (the Jenkins pipeline uses it); a plain `docker build` says "dev".
 ARG APP_VERSION=dev
 ARG GIT_COMMIT=unknown
 ARG BUILD_NUMBER=

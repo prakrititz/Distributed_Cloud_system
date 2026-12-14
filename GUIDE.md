@@ -344,6 +344,29 @@ In its image the controller is served by gunicorn (`gunicorn.conf.py`: one
 process, many threads, a graceful stop); `python app.py` is still the way to
 run it by hand.
 
+### Images and versions
+
+`scripts/build-images.sh` builds the four images (controller, worker, client,
+web) with one version tag; `--push` also pushes them to Docker Hub
+(`anshgupta0310/object-store-*`; `REGISTRY` changes that). The Jenkins pipeline
+runs the same script.
+
+| Built by | Tag | Example |
+|---|---|---|
+| Jenkins | `<build number>-<commit>` | `42-ba4262b` |
+| hand | `<commit>` | `ba4262b` |
+| hand, with uncommitted changes | `<commit>-dirty` (never pushed) | `ba4262b-dirty` |
+
+Every image is also tagged `latest`, but deployments always use the exact
+tag. Each image knows its build: `GET /version`, the JSON logs, the web page's
+footer and `docker inspect` (OCI labels) all show it. A plain
+`docker compose build` says `dev`.
+
+```bash
+scripts/build-images.sh --dry-run     # show the commands
+scripts/build-images.sh --push        # build and push (docker login first)
+```
+
 ---
 
 ## 5. Restarts and stored data
