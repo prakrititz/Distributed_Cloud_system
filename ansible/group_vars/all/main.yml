@@ -1,0 +1,6 @@
+# Settings for every host. Secrets are in vault.yml next to this file,
+# encrypted with Ansible Vault; they are only referred to here.
+
+# The clients and their API keys (name: key). The controller gets them as
+# API_KEYS through the Secret object-store-api-keys.
+object_store_api_keys: "{{ vault_object_store_api_keys }}"

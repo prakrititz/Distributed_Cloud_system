@@ -1,11 +1,13 @@
-# Sets up this machine from scratch:
+# Sets up this machine from scratch and deploys the store:
 #
 #     cd ansible
-#     ansible-playbook site.yml -K
+#     ansible-playbook site.yml -K --vault-password-file ~/.ansible/vault-pass-object-store
 #
 # -K asks for your sudo password (packages, Docker, the kubeconfig for
 # Jenkins). Everything that needs sudo is tagged "sudo", so on a machine that
 # is already set up, --skip-tags sudo runs without it.
+#
+# Deploys the tag in k8s/kustomization.yaml unless -e image_tag=... is given.
 - name: Prepare the host
   hosts: local
   gather_facts: true
@@ -18,3 +20,10 @@
       tags: [sudo, docker]
     - role: minikube
       tags: [minikube]
+
+- name: Deploy the object store
+  hosts: local
+  gather_facts: false
+  roles:
+    - role: object_store
+      tags: [deploy]

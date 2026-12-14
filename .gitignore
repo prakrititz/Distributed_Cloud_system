@@ -33,3 +33,6 @@ data/
 
 # downloads saved by the client containers
 downloads/
+
+# the overlay Ansible writes for each deployment (ansible/roles/object_store)
+.deploy/

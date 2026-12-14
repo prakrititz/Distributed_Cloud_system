@@ -1,0 +1,20 @@
+# Deploys one build of the store to the cluster. Jenkins runs this after
+# pushing the images:
+#
+#     cd ansible
+#     ansible-playbook deploy.yml -e image_tag=42-218c08d --vault-password-file <file>
+#
+# It applies the manifests with every image set to image_tag, waits for the
+# rollout, checks that the new version answers through the Ingress, and writes
+# the previous and new tags to .deploy/deployed.json (used to roll back).
+- name: Deploy the object store
+  hosts: local
+  gather_facts: false
+  pre_tasks:
+    - name: Check that a tag was given
+      ansible.builtin.assert:
+        that: image_tag | default('') | length > 0
+        fail_msg: "Say which build to deploy: -e image_tag=<tag>"
+        quiet: true
+  roles:
+    - role: object_store

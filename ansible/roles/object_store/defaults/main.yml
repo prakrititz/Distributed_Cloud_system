@@ -1,0 +1,37 @@
+# Where the manifests are: k8s/ is the base (kubectl apply -k k8s/ works on
+# its own). For each deployment the role writes an overlay into .deploy/ (not
+# in git) that sets the image tag and adds what the base cannot know.
+object_store_repo_root: "{{ playbook_dir | dirname }}"
+object_store_base_dir: "{{ object_store_repo_root }}/k8s"
+object_store_overlay_dir: "{{ object_store_repo_root }}/.deploy"
+object_store_namespace: object-store
+
+# Which build to run: -e image_tag=<tag> (Jenkins passes <build>-<commit>).
+# Without it, the tag written in k8s/kustomization.yaml.
+object_store_base_tag: "{{ (lookup('ansible.builtin.file', object_store_base_dir ~ '/kustomization.yaml') | from_yaml)['images'][0]['newTag'] }}"
+object_store_image_tag: "{{ image_tag | default(object_store_base_tag, true) }}"
+object_store_registry: anshgupta0310
+object_store_images:
+  - controller
+  - worker
+  - web
+
+# The client in ADMINS whose key the smoke test uses to list the workers.
+object_store_admin_client: admin
+object_store_workers: 4
+
+# How long the whole rollout may take (seconds). The workers update one at a
+# time, each counted ready only after 10 s, so 4 workers take about 2 minutes.
+object_store_rollout_timeout: 600
+
+# How long pulling the new controller image may take (seconds). A tag that
+# cannot be pulled fails the deploy after this, before anything is replaced.
+object_store_pull_timeout: 180
+
+# The store's address for the smoke test. Empty: http://<the Ingress address>.
+object_store_url: ""
+
+# Where to look for kubectl (it renders the Kustomize overlay) besides PATH.
+object_store_kubectl_dirs:
+  - /usr/local/bin
+  - /snap/bin

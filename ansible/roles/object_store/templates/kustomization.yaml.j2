@@ -1,0 +1,29 @@
+# {{ ansible_managed }}
+# One deployment of the object store: the manifests in k8s/ with every image
+# at tag {{ object_store_image_tag }}. Written by the object_store role; not in git.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - {{ object_store_base_dir | relpath(object_store_overlay_dir) }}
+
+images:
+{% for image in object_store_images %}
+  - name: anshgupta0310/object-store-{{ image }}
+    newName: {{ object_store_registry }}/object-store-{{ image }}
+    newTag: "{{ object_store_image_tag }}"
+{% endfor %}
+
+# The controller reads API_KEYS only when it starts. A fingerprint of the keys
+# in its pod template restarts it whenever the keys change, and only then.
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: controller
+      spec:
+        template:
+          metadata:
+            annotations:
+              object-store/api-keys-sha256: "{{ object_store_api_keys_env | hash('sha256') }}"

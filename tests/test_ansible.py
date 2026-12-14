@@ -2,9 +2,12 @@
 no Ansible needed.
 
 They encode decisions that are easy to undo by accident:
-- nothing that carries the cluster credentials is ever printed (no_log)
+- secrets are only in vault.yml, and that file stays encrypted
+- nothing that carries a key or a kubeconfig is ever printed (no_log)
 - what needs sudo is tagged "sudo", so the rest runs without a password
-- kubectl is checked against its published checksum
+- deploy.yml refuses to run without a tag, and sets every image to that tag
+- the controller restarts when the keys change (a fingerprint in its pod)
+- the overlay Ansible writes is never committed
 """
 import os
 import re
@@ -16,6 +19,7 @@ yaml = pytest.importorskip("yaml")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ANSIBLE = os.path.join(ROOT, "ansible")
 ROLES = os.path.join(ANSIBLE, "roles")
+VAULT = os.path.join(ANSIBLE, "group_vars", "all", "vault.yml")
 
 
 def read(*parts):
@@ -31,7 +35,7 @@ def yaml_files():
     for folder, _, names in os.walk(ANSIBLE):
         for name in names:
             path = os.path.join(folder, name)
-            if name.endswith((".yml", ".yaml")):
+            if name.endswith((".yml", ".yaml")) and path != VAULT:
                 yield os.path.relpath(path, ANSIBLE)
 
 
@@ -71,9 +75,11 @@ def test_every_role_has_tasks_and_meta(role):
 
 
 def test_the_playbooks_use_roles_that_exist():
-    for role in roles_in("site.yml"):
-        assert os.path.isdir(os.path.join(ROLES, role)), role
-    assert roles_in("site.yml") == ["common", "docker", "minikube"]
+    for playbook in ("site.yml", "deploy.yml"):
+        for role in roles_in(playbook):
+            assert os.path.isdir(os.path.join(ROLES, role)), (playbook, role)
+    assert roles_in("site.yml") == ["common", "docker", "minikube", "object_store"]
+    assert roles_in("deploy.yml") == ["object_store"]
 
 
 def test_modules_are_named_in_full():
@@ -96,13 +102,31 @@ def test_the_config_points_at_the_inventory_and_roles():
     cfg = read("ansible.cfg")
     assert re.search(r"^inventory\s*=\s*inventory.ini$", cfg, re.M)
     assert re.search(r"^roles_path\s*=\s*roles$", cfg, re.M)
+    # the vault password is given on the command line (Jenkins: a credential)
+    assert "vault_password_file" not in cfg
     assert "localhost ansible_connection=local" in read("inventory.ini")
 
 
 # --- secrets ----------------------------------------------------------------
 
+def test_the_vault_file_is_encrypted():
+    with open(VAULT, encoding="utf-8") as f:
+        first = f.readline()
+        rest = f.read()
+    assert first.startswith("$ANSIBLE_VAULT;1.1;AES256"), "vault.yml must stay encrypted: ansible-vault encrypt it"
+    assert re.fullmatch(r"[0-9a-f\s]+", rest)
+
+
+def test_plain_variables_only_refer_to_the_vault():
+    values = load("group_vars", "all", "main.yml")
+    assert values["object_store_api_keys"] == "{{ vault_object_store_api_keys }}"
+    for path in yaml_files():
+        assert not re.search(r"(?i)^\s*(api_key|password|token|secret)\w*:\s*['\"]?[A-Za-z0-9_\-]{16,}",
+                             read(path), re.M), path
+
+
 def test_nothing_secret_is_ever_printed():
-    # tasks that handle the cluster credentials must not show them
+    # tasks that handle a key or the cluster credentials must not show them
     # on failure or with -v
     must_hide = re.compile(r"Authorization|kind: Secret|API_KEYS|api_keys_env:|minikube_kubeconfig|config view --minify --flatten")
     hidden = []
@@ -112,7 +136,13 @@ def test_nothing_secret_is_ever_printed():
         if must_hide.search(yaml.safe_dump(task, width=1000)):
             assert task.get("no_log") is True, (role, task["name"])
             hidden.append(task["name"])
-    assert len(hidden) == 2, hidden
+    assert len(hidden) == 5, hidden
+
+
+def test_the_overlay_directory_is_never_committed():
+    with open(os.path.join(ROOT, ".gitignore"), encoding="utf-8") as f:
+        assert ".deploy/" in f.read().split()
+    assert load("roles", "object_store", "defaults", "main.yml")["object_store_overlay_dir"].endswith("/.deploy")
 
 
 # --- sudo -------------------------------------------------------------------
@@ -130,6 +160,8 @@ def test_what_needs_sudo_is_tagged_sudo():
             assert all(t.get("become") for t in task["block"] if t.get("ansible.builtin.file") or t.get("ansible.builtin.copy"))
         else:
             assert not task.get("become"), task["name"]
+    for task in tasks("object_store"):
+        assert not task.get("become"), task["name"]
 
 
 def test_jenkins_kubeconfig_is_private():
@@ -143,3 +175,76 @@ def test_kubectl_is_verified_by_checksum():
     get = next(t["ansible.builtin.get_url"] for t in tasks("common") if "ansible.builtin.get_url" in t)
     assert get["url"].startswith("https://dl.k8s.io/")
     assert get["checksum"].startswith("sha256:https://dl.k8s.io/")
+
+
+# --- deploying --------------------------------------------------------------
+
+def test_deploy_refuses_to_run_without_a_tag():
+    play = load("deploy.yml")[0]
+    check = play["pre_tasks"][0]["ansible.builtin.assert"]
+    assert "image_tag" in check["that"]
+
+
+def test_the_role_refuses_dirty_and_malformed_tags():
+    check = tasks("object_store")[0]["ansible.builtin.assert"]["that"]
+    assert any("-dirty" in c for c in check)
+    assert any("match(" in c for c in check)
+    pattern = re.search(r"match\('([^']+)'\)", " ".join(check)).group(1)
+    assert re.match(pattern, "42-218c08d") and re.match(pattern, "218c08d")
+    assert not re.match(pattern, "bad/tag") and not re.match(pattern, "")
+
+
+def test_the_overlay_sets_every_image_to_the_tag():
+    defaults = load("roles", "object_store", "defaults", "main.yml")
+    base = yaml.safe_load(open(os.path.join(ROOT, "k8s", "kustomization.yaml"), encoding="utf-8"))
+    assert sorted(f"anshgupta0310/object-store-{i}" for i in defaults["object_store_images"]) == \
+        sorted(i["name"] for i in base["images"])
+    template = read("roles", "object_store", "templates", "kustomization.yaml.j2")
+    assert "{% for image in object_store_images %}" in template
+    assert 'newTag: "{{ object_store_image_tag }}"' in template
+    assert "object_store_base_dir | relpath(object_store_overlay_dir)" in template
+
+
+def test_the_controller_restarts_when_the_keys_change():
+    template = read("roles", "object_store", "templates", "kustomization.yaml.j2")
+    patch = yaml.safe_load(re.search(r"patch: \|-\n((?:      .*\n?)+)", template).group(1).replace("\n      ", "\n").strip())
+    assert patch["kind"] == "Deployment" and patch["metadata"]["name"] == "controller"
+    annotations = patch["spec"]["template"]["metadata"]["annotations"]
+    assert "hash('sha256')" in annotations["object-store/api-keys-sha256"]
+
+
+def test_deploy_waits_for_the_rollout_then_checks_the_versions():
+    names = [t["name"] for t in tasks("object_store")]
+    apply = next(t["kubernetes.core.k8s"] for t in tasks("object_store") if t["name"].startswith("Apply the manifests"))
+    assert apply["wait"] is True and apply["apply"] is True
+    after = names[names.index("Apply the manifests and wait for the rollout"):]
+    for check in ("controller answers with the new version", "web page is the new version",
+                  "workers are alive and run the new version"):
+        assert any(check in n for n in after), check
+
+
+def test_deploy_records_the_previous_tag_for_rollbacks():
+    record = next(t for t in tasks("object_store") if t["name"].startswith("Record what was deployed"))
+    content = record["ansible.builtin.copy"]["content"]
+    assert "previous_image_tag" in content and "image_tag" in content
+    assert record["ansible.builtin.copy"]["dest"].endswith("/deployed.json")
+
+
+def test_the_new_controller_image_is_pulled_before_the_controller_is_replaced():
+    names = [t["name"] for t in tasks("object_store")]
+    pull = next(t for t in tasks("object_store") if t["name"].startswith("Pull the new controller image"))
+    assert names.index(pull["name"]) < names.index("Apply the manifests and wait for the rollout")
+    assert pull["when"] == "object_store_previous_tag != object_store_image_tag"
+    job = next(t["kubernetes.core.k8s"] for t in pull["block"] if t["kubernetes.core.k8s"]["state"] == "present")
+    assert job["wait"] is True and job["wait_condition"]["type"] == "Complete"
+    spec = job["definition"]["spec"]
+    assert spec["backoffLimit"] == 0 and "activeDeadlineSeconds" in spec
+    pod = spec["template"]["spec"]
+    # it must pass Pod Security "restricted", like every pod in the namespace
+    assert pod["securityContext"]["runAsNonRoot"] is True
+    assert pod["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+    container = pod["containers"][0]
+    assert container["securityContext"]["allowPrivilegeEscalation"] is False
+    assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
+    # a tag that cannot be pulled stops the deploy, with the old version running
+    assert any("ansible.builtin.fail" in t for t in pull["rescue"])

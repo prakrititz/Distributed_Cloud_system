@@ -1,0 +1,258 @@
+- name: Check the image tag and the API keys
+  ansible.builtin.assert:
+    that:
+      - object_store_image_tag is match('^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$')
+      - object_store_image_tag is not search('-dirty$')
+      - object_store_api_keys is mapping
+      - object_store_admin_client in object_store_api_keys
+      - object_store_api_keys.keys() | reject('match', '^[A-Za-z0-9_.-]+$') | list | length == 0
+      - object_store_api_keys.values() | map('length') | min >= 16
+    fail_msg: >-
+      Need a valid image_tag (a "-dirty" build is never pushed) and, in
+      object_store_api_keys, a key of at least 16 characters for every client,
+      the admin client "{{ object_store_admin_client }}" included.
+    quiet: true
+
+- name: Put the API keys in the form the controller reads (client=key,...)
+  ansible.builtin.set_fact:
+    object_store_api_keys_env: >-
+      {% for client, key in object_store_api_keys | dictsort %}{{ client }}={{ key }}{{ '' if loop.last else ',' }}{% endfor %}
+  no_log: true
+
+- name: Find the version running now
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    name: controller
+    namespace: "{{ object_store_namespace }}"
+  register: object_store_running
+
+- name: Remember it, to roll back to
+  ansible.builtin.set_fact:
+    object_store_previous_tag: >-
+      {{ (object_store_running.resources[0].spec.template.spec.containers[0].image.split(':') | last)
+         if object_store_running.resources else '' }}
+
+- name: Create the overlay directory
+  ansible.builtin.file:
+    path: "{{ object_store_overlay_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Write the overlay for this deployment
+  ansible.builtin.template:
+    src: kustomization.yaml.j2
+    dest: "{{ object_store_overlay_dir }}/kustomization.yaml"
+    mode: "0644"
+
+- name: Render the manifests
+  ansible.builtin.set_fact:
+    object_store_manifests: >-
+      {{ lookup('kubernetes.core.kustomize', dir=object_store_overlay_dir, opt_dirs=object_store_kubectl_dirs)
+         | from_yaml_all | list }}
+
+- name: Create the namespace
+  kubernetes.core.k8s:
+    state: present
+    apply: true
+    definition: "{{ object_store_manifests | selectattr('kind', 'eq', 'Namespace') | list }}"
+
+- name: Store the API keys in the Secret object-store-api-keys
+  kubernetes.core.k8s:
+    state: present
+    apply: true
+    definition:
+      apiVersion: v1
+      kind: Secret
+      type: Opaque
+      metadata:
+        name: object-store-api-keys
+        namespace: "{{ object_store_namespace }}"
+        labels:
+          app.kubernetes.io/part-of: object-store
+          app.kubernetes.io/managed-by: ansible
+      data:
+        API_KEYS: "{{ object_store_api_keys_env | b64encode }}"
+  no_log: true
+
+# The controller is replaced with Recreate: the old one stops before the new
+# one starts, and the store is unavailable in between. Pulling the new image
+# first keeps the download out of that gap (about half of it), and an image
+# that cannot be pulled fails the deploy while the old version still runs.
+- name: Pull the new controller image before the controller is replaced
+  when: object_store_previous_tag != object_store_image_tag
+  vars:
+    object_store_controller_image: >-
+      {{ (object_store_manifests | selectattr('kind', 'eq', 'Deployment')
+          | selectattr('metadata.name', 'eq', 'controller') | first).spec.template.spec.containers[0].image }}
+  block:
+    - name: Remove a pull job left over from an earlier deploy
+      kubernetes.core.k8s:
+        state: absent
+        kind: Job
+        name: prepull-controller
+        namespace: "{{ object_store_namespace }}"
+        delete_options:
+          propagationPolicy: Background
+        wait: true
+
+    - name: Pull the image on the node, with a job that only starts it
+      kubernetes.core.k8s:
+        state: present
+        wait: true
+        wait_condition:
+          type: Complete
+          status: "True"
+        wait_timeout: "{{ object_store_pull_timeout | int + 30 }}"
+        definition:
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: prepull-controller
+            namespace: "{{ object_store_namespace }}"
+            labels:
+              app.kubernetes.io/part-of: object-store
+              app.kubernetes.io/managed-by: ansible
+          spec:
+            backoffLimit: 0
+            activeDeadlineSeconds: "{{ object_store_pull_timeout | int }}"
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/part-of: object-store
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 10001
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: pull
+                    image: "{{ object_store_controller_image }}"
+                    command: ["python", "-c", "pass"]
+                    resources:
+                      requests: {cpu: 10m, memory: 16Mi}
+                      limits: {cpu: 100m, memory: 64Mi}
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: [ALL]
+
+    - name: Remove the pull job
+      kubernetes.core.k8s:
+        state: absent
+        kind: Job
+        name: prepull-controller
+        namespace: "{{ object_store_namespace }}"
+        delete_options:
+          propagationPolicy: Background
+
+  rescue:
+    - name: Remove the failed pull job
+      kubernetes.core.k8s:
+        state: absent
+        kind: Job
+        name: prepull-controller
+        namespace: "{{ object_store_namespace }}"
+        delete_options:
+          propagationPolicy: Background
+
+    - name: Stop, with the running version untouched
+      ansible.builtin.fail:
+        msg: >-
+          Could not pull {{ object_store_controller_image }} within {{ object_store_pull_timeout }} s
+          (is that tag on Docker Hub?). Nothing was replaced: {{ object_store_previous_tag or 'nothing' }}
+          still runs.
+
+- name: Apply the manifests and wait for the rollout
+  kubernetes.core.k8s:
+    state: present
+    apply: true
+    definition: "{{ object_store_manifests | rejectattr('kind', 'eq', 'Namespace') | list }}"
+    wait: true
+    wait_sleep: 3
+    wait_timeout: "{{ object_store_rollout_timeout | int }}"
+
+- name: Find the Ingress address
+  kubernetes.core.k8s_info:
+    kind: Ingress
+    name: object-store
+    namespace: "{{ object_store_namespace }}"
+  register: object_store_ingress
+  until: >-
+    object_store_ingress.resources | length > 0
+    and object_store_ingress.resources[0].status.loadBalancer.ingress | default([]) | length > 0
+  retries: 60
+  delay: 2
+  when: not object_store_url
+
+- name: Work out the store's address
+  ansible.builtin.set_fact:
+    object_store_address: >-
+      {{ object_store_url if object_store_url else
+         'http://' ~ (object_store_ingress.resources[0].status.loadBalancer.ingress[0].ip
+                      | default(object_store_ingress.resources[0].status.loadBalancer.ingress[0].hostname)) }}
+
+- name: Check that the controller answers with the new version
+  ansible.builtin.uri:
+    url: "{{ object_store_address }}/version"
+  register: object_store_controller_version
+  until: (object_store_controller_version.json | default({})).version | default('') == object_store_image_tag
+  retries: 30
+  delay: 2
+
+- name: Check that the web page is the new version
+  ansible.builtin.uri:
+    url: "{{ object_store_address }}/web-version"
+  register: object_store_web_version
+  until: (object_store_web_version.json | default({})).version | default('') == object_store_image_tag
+  retries: 30
+  delay: 2
+
+- name: Ask the controller for its workers
+  ansible.builtin.uri:
+    url: "{{ object_store_address }}/api/v1/nodes"
+    headers:
+      Authorization: "Bearer {{ object_store_api_keys[object_store_admin_client] }}"
+  register: object_store_nodes
+  until: >-
+    object_store_nodes.json | default([])
+    | selectattr('alive') | selectattr('version', 'eq', object_store_image_tag)
+    | list | length >= object_store_workers
+  retries: 30
+  delay: 2
+  failed_when: false
+  no_log: true   # the request carries the admin key
+
+- name: Check that all the workers are alive and run the new version
+  ansible.builtin.assert:
+    that:
+      - object_store_nodes.status | default(0) == 200
+      - object_store_workers_ok | length >= object_store_workers
+    fail_msg: "Expected {{ object_store_workers }} workers alive at {{ object_store_image_tag }}; got: {{ object_store_workers_seen }}"
+    success_msg: "{{ object_store_workers_ok | length }} workers alive at {{ object_store_image_tag }}"
+  vars:
+    object_store_workers_seen: >-
+      {{ object_store_nodes.json | default([]) | map(attribute='node') | zip(
+           object_store_nodes.json | default([]) | map(attribute='alive'),
+           object_store_nodes.json | default([]) | map(attribute='version', default=None)) | list }}
+    object_store_workers_ok: >-
+      {{ object_store_nodes.json | default([]) | selectattr('alive')
+         | selectattr('version', 'eq', object_store_image_tag) | list }}
+
+- name: Record what was deployed, and what ran before
+  ansible.builtin.copy:
+    dest: "{{ object_store_overlay_dir }}/deployed.json"
+    content: >
+      {{ {'image_tag': object_store_image_tag,
+          'previous_image_tag': object_store_previous_tag,
+          'url': object_store_address} | to_nice_json }}
+    mode: "0644"
+
+- name: Done
+  ansible.builtin.debug:
+    msg: >-
+      {{ object_store_image_tag }} is live at {{ object_store_address }}/
+      (before: {{ object_store_previous_tag or 'nothing' }})

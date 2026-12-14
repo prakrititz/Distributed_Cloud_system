@@ -469,24 +469,62 @@ kubectl -n object-store rollout restart sts/worker       # replace every worker,
 kubectl -n object-store logs deploy/controller -f        # the JSON logs
 ```
 
-## 7c. Set up the machine with Ansible
+## 7c. Deploy with Ansible
 
-`ansible/` sets up this machine. Everything runs on localhost.
+`ansible/` sets up this machine and deploys the store. Everything runs on
+localhost.
+
+| Playbook | Runs | For |
+|---|---|---|
+| `site.yml` | roles `common`, `docker`, `minikube`, `object_store` | a machine from scratch, by hand |
+| `deploy.yml` | role `object_store` | one build; Jenkins runs it after pushing the images |
 
 | Role | What it does |
 |---|---|
 | `common` (sudo) | base packages; the Python libraries for Ansible's Kubernetes and Vault modules; kubectl in `/usr/local/bin`, checked against its published SHA-256 |
 | `docker` (sudo) | Docker running; you and Jenkins in the `docker` group (Jenkins is restarted to pick it up) |
 | `minikube` | starts minikube if it is down (Calico, ingress, metrics-server); waits for the ingress controller; gives Jenkins its own kubeconfig (sudo) |
+| `object_store` | puts the API keys in the Secret, applies `k8s/` with every image at one tag, waits for the rollout, then checks through the Ingress that the controller, the web page and all four workers run that tag |
+
+The API keys live in `ansible/group_vars/all/vault.yml`, encrypted with
+Ansible Vault. The vault password is never in git: keep it in a file of your
+own (mode 600) and pass it with `--vault-password-file`.
 
 ```bash
 cd ansible
 ansible-galaxy collection install -r requirements.yml         # once
-ansible-playbook site.yml -K                                    # everything; -K asks for your sudo password
-ansible-playbook site.yml --skip-tags sudo                      # a machine already set up: no sudo needed
+V="--vault-password-file ~/.ansible/vault-pass-object-store"
+
+ansible-playbook site.yml -K $V                                 # everything; -K asks for your sudo password
+ansible-playbook site.yml --skip-tags sudo $V                   # a machine already set up: no sudo needed
+ansible-playbook deploy.yml -e image_tag=42-218c08d $V          # one build (what Jenkins does)
+
+ansible-vault view group_vars/all/vault.yml $V                  # see the API keys (to sign in on the web page)
+ansible-vault edit group_vars/all/vault.yml $V                  # change them: the next deploy restarts the controller
 ```
 
-- Nothing that carries the cluster credentials is ever printed (`no_log`).
+**What a deploy does.**
+- It writes an overlay to `.deploy/` (not in git) that sets every image to
+  `image_tag` and puts a fingerprint (SHA-256) of the API keys in the
+  controller's pod. The controller reads its keys only at start, so it
+  restarts exactly when the keys change.
+- When the tag changes, it first pulls the new controller image onto the node
+  (a Job that only starts it). The controller is replaced with `Recreate`, so
+  the store is briefly unavailable: about 12 s with the pull inside that gap,
+  about half without it. An image that cannot be pulled stops the deploy here,
+  with the old version still running.
+- It applies the overlay and waits until every Deployment and the StatefulSet
+  have finished rolling out. web and the workers roll with no failed
+  request.
+- It writes the new tag and the tag that ran before to
+  `.deploy/deployed.json`: that is what a rollback goes back to.
+
+**Safety.**
+- A missing tag, a malformed one, or a `-dirty` build (never pushed) is
+  refused before anything is touched.
+- Nothing that carries a key or the cluster credentials is ever printed
+  (`no_log`).
+- Run twice with the same tag, a deploy changes nothing.
 - `ansible-lint` passes with the strictest profile (`production`;
   `ansible/.ansible-lint`).
 
