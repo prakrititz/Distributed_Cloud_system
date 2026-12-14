@@ -2,7 +2,8 @@
 no Ansible needed.
 
 They encode decisions that are easy to undo by accident:
-- secrets are only in vault.yml, and that file stays encrypted
+- secrets are only in HashiCorp Vault; the logins to it only in vault.yml,
+  and that file stays encrypted
 - nothing that carries a key or a kubeconfig is ever printed (no_log)
 - what needs sudo is tagged "sudo", so the rest runs without a password
 - deploy.yml refuses to run without a tag, and sets every image to that tag
@@ -78,14 +79,14 @@ def test_the_playbooks_use_roles_that_exist():
     for playbook in ("site.yml", "deploy.yml"):
         for role in roles_in(playbook):
             assert os.path.isdir(os.path.join(ROLES, role)), (playbook, role)
-    assert roles_in("site.yml") == ["common", "docker", "minikube", "elk", "object_store"]
+    assert roles_in("site.yml") == ["common", "docker", "hashicorp_vault", "minikube", "elk", "object_store"]
     assert roles_in("deploy.yml") == ["object_store"]
 
 
 def test_modules_are_named_in_full():
     # ansible-lint's fqcn rule: "ansible.builtin.copy", never "copy"
     keywords = {"name", "when", "register", "loop", "vars", "tags", "become", "block", "notify",
-                "no_log", "changed_when", "failed_when", "until", "retries", "delay"}
+                "no_log", "changed_when", "failed_when", "until", "retries", "delay", "loop_control"}
     for role, task in all_tasks():
         modules = [k for k in task if k not in keywords]
         if "block" in task:
@@ -117,9 +118,19 @@ def test_the_vault_file_is_encrypted():
     assert re.fullmatch(r"[0-9a-f\s]+", rest)
 
 
-def test_plain_variables_only_refer_to_the_vault():
+def test_plain_variables_only_refer_to_the_vaults():
     values = load("group_vars", "all", "main.yml")
-    assert values["object_store_api_keys"] == "{{ vault_object_store_api_keys }}"
+    # the secrets come from HashiCorp Vault, read with Ansible's own login ...
+    assert re.fullmatch(
+        r"\{\{ lookup\('community\.hashi_vault\.vault_kv2_get', 'object-store/api-keys', engine_mount_point='secret',"
+        r" role_id=hashicorp_vault_ansible_role_id, secret_id=hashicorp_vault_ansible_secret_id\)\.secret \}\}",
+        values["object_store_api_keys"])
+    # ... whose IDs (and Jenkins') are in the encrypted vault.yml
+    for who in ("ansible", "jenkins"):
+        for kind in ("role_id", "secret_id"):
+            name = f"hashicorp_vault_{who}_{kind}"
+            assert values[name] == "{{ vault_hashicorp_" + name[len("hashicorp_vault_"):] + " }}", name
+    assert values["ansible_hashi_vault_url"] == "http://127.0.0.1:8200"
     for path in yaml_files():
         assert not re.search(r"(?i)^\s*(api_key|password|token|secret)\w*:\s*['\"]?[A-Za-z0-9_\-]{16,}",
                              read(path), re.M), path

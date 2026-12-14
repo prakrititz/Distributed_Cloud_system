@@ -1,0 +1,64 @@
+# Puts the Docker Hub login Jenkins pushes the images with into HashiCorp
+# Vault (secret/object-store/dockerhub). You type the access token: it is
+# never written to a file or shown.
+#
+#     cd ansible
+#     ansible-playbook vault-dockerhub.yml --vault-password-file ~/.ansible/vault-pass-object-store
+#
+# Run it again to change the token. Writes as root (the token in
+# ~/.ansible/hashicorp-vault/init.yml): neither Ansible's nor Jenkins' login
+# may write.
+- name: Put the Docker Hub login into HashiCorp Vault
+  hosts: local
+  gather_facts: false
+  vars_prompt:
+    - name: dockerhub_user
+      prompt: Docker Hub user
+      default: anshgupta0310
+      private: false
+    - name: dockerhub_token
+      prompt: Docker Hub access token (read and write)
+      private: true
+  vars:
+    hashicorp_vault_init_file: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ansible/hashicorp-vault/init.yml"
+  tasks:
+    - name: The token must not be empty
+      ansible.builtin.assert:
+        that: dockerhub_token | length > 0
+        quiet: true
+
+    - name: Read the root token
+      ansible.builtin.include_vars:
+        file: "{{ hashicorp_vault_init_file }}"
+      no_log: true
+
+    - name: Write the Docker Hub login
+      community.hashi_vault.vault_kv2_write:
+        url: "{{ ansible_hashi_vault_url }}"
+        auth_method: token
+        token: "{{ hashicorp_vault_root_token }}"
+        engine_mount_point: secret
+        path: object-store/dockerhub
+        data:
+          username: "{{ dockerhub_user }}"
+          token: "{{ dockerhub_token }}"
+      no_log: true
+
+    - name: Read it back as Jenkins
+      community.hashi_vault.vault_kv2_get:
+        url: "{{ ansible_hashi_vault_url }}"
+        auth_method: approle
+        role_id: "{{ hashicorp_vault_jenkins_role_id }}"
+        secret_id: "{{ hashicorp_vault_jenkins_secret_id }}"
+        engine_mount_point: secret
+        path: object-store/dockerhub
+      register: dockerhub_as_jenkins
+      no_log: true
+
+    - name: Jenkins must read the same login
+      ansible.builtin.assert:
+        that:
+          - dockerhub_as_jenkins.secret.username == dockerhub_user
+          - dockerhub_as_jenkins.secret.token == dockerhub_token
+        quiet: true
+      no_log: true

@@ -1,12 +1,31 @@
-# Settings for every host. Secrets are in vault.yml next to this file,
-# encrypted with Ansible Vault; they are only referred to here.
+# Settings for every host.
+#
+# The store's secrets live in HashiCorp Vault (vault/, set up by the role
+# hashicorp_vault) and are read from it when a play needs them. Ansible logs
+# in with its own AppRole, whose IDs are in vault.yml next to this file
+# (encrypted with Ansible Vault). Its policy lets it read these two secrets and
+# nothing else (vault/policies/object-store-ansible.hcl).
+
+hashicorp_vault_ansible_role_id: "{{ vault_hashicorp_ansible_role_id }}"
+hashicorp_vault_ansible_secret_id: "{{ vault_hashicorp_ansible_secret_id }}"
+hashicorp_vault_jenkins_role_id: "{{ vault_hashicorp_jenkins_role_id }}"
+hashicorp_vault_jenkins_secret_id: "{{ vault_hashicorp_jenkins_secret_id }}"
+
+# Where Vault is, for the community.hashi_vault lookups and modules. The login
+# is passed to each lookup itself: the collection reads ansible_hashi_vault_*
+# variables as they are written, without filling in {{ }}.
+ansible_hashi_vault_url: http://127.0.0.1:8200
+ansible_hashi_vault_auth_method: approle
 
 # The clients and their API keys (name: key). The controller gets them as
 # API_KEYS through the Secret object-store-api-keys.
-object_store_api_keys: "{{ vault_object_store_api_keys }}"
+object_store_api_keys: "{{ lookup('community.hashi_vault.vault_kv2_get', 'object-store/api-keys', engine_mount_point='secret',
+  role_id=hashicorp_vault_ansible_role_id, secret_id=hashicorp_vault_ansible_secret_id).secret }}"
 
 # The log stack (role elk).
-elk_elastic_password: "{{ vault_elastic_password }}"
-elk_kibana_system_password: "{{ vault_kibana_system_password }}"
-elk_logstash_writer_password: "{{ vault_logstash_writer_password }}"
-elk_kibana_encryption_key: "{{ vault_kibana_encryption_key }}"
+elk_secrets: "{{ lookup('community.hashi_vault.vault_kv2_get', 'object-store/elk', engine_mount_point='secret',
+  role_id=hashicorp_vault_ansible_role_id, secret_id=hashicorp_vault_ansible_secret_id).secret }}"
+elk_elastic_password: "{{ elk_secrets.elastic_password }}"
+elk_kibana_system_password: "{{ elk_secrets.kibana_system_password }}"
+elk_logstash_writer_password: "{{ elk_secrets.logstash_writer_password }}"
+elk_kibana_encryption_key: "{{ elk_secrets.kibana_encryption_key }}"

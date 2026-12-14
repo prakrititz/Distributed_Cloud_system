@@ -248,8 +248,10 @@ def test_the_role_checks_that_logs_arrive():
         names.index("Check that the store's logs reach Elasticsearch")
 
 
-def test_the_passwords_are_only_in_the_vault():
+def test_the_passwords_are_only_in_hashicorp_vault():
     values = yaml.safe_load(read("ansible", "group_vars", "all", "main.yml"))
+    assert "'object-store/elk'" in values["elk_secrets"]
+    assert "role_id=hashicorp_vault_ansible_role_id" in values["elk_secrets"]
     for name in ("elk_elastic_password", "elk_kibana_system_password", "elk_logstash_writer_password",
                  "elk_kibana_encryption_key"):
-        assert values[name] == "{{ vault_" + name[len("elk_"):] + " }}", name
+        assert values[name] == "{{ elk_secrets." + name[len("elk_"):] + " }}", name

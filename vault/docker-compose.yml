@@ -1,0 +1,37 @@
+# HashiCorp Vault for the object store: where its secrets live.
+#
+#   secret/object-store/api-keys    the clients' API keys (client1, client2, admin)
+#   secret/object-store/elk         the log stack's passwords
+#   secret/object-store/dockerhub   the Docker Hub user and access token (put in by a person)
+#
+# A real server, not dev mode: the data stays on a volume, and after a restart
+# Vault is sealed until it is unsealed. The Ansible role hashicorp_vault starts
+# it, initialises it once (the unseal key and root token go, encrypted with
+# Ansible Vault, to ~/.ansible/hashicorp-vault/init.yml), unseals it, and sets
+# up who may read what (policies/). Listens on this machine only.
+name: objstore-vault
+
+services:
+  vault:
+    image: hashicorp/vault:2.2.2
+    command: server
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+    ports:
+      - "127.0.0.1:8200:8200"
+    volumes:
+      - ./config/vault.hcl:/vault/config/vault.hcl:ro
+      - vault-data:/vault/file
+      - vault-logs:/vault/logs
+    mem_limit: 256m
+    healthcheck:
+      # up (sealed or not): Ansible unseals it
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8200/v1/sys/health?sealedcode=200&uninitcode=200&standbyok=true"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+volumes:
+  vault-data:
+  vault-logs:

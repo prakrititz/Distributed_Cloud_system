@@ -7,6 +7,9 @@
 # Jenkins). Everything that needs sudo is tagged "sudo", so on a machine that
 # is already set up, --skip-tags sudo runs without it.
 #
+# Starts HashiCorp Vault, where the secrets are, and unseals it: after a
+# reboot, run it with --tags vault before anything else.
+#
 # Keeps the version that runs now unless -e image_tag=... is given (on an
 # empty cluster: the tag in k8s/kustomization.yaml).
 - name: Prepare the host
@@ -19,6 +22,8 @@
     - role: docker
       become: true
       tags: [sudo, docker]
+    - role: hashicorp_vault
+      tags: [vault]
     - role: minikube
       tags: [minikube]
     - role: elk

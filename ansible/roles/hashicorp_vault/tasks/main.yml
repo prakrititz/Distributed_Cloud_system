@@ -1,0 +1,241 @@
+# Runs as you (Docker through the docker group).
+- name: Start Vault
+  community.docker.docker_compose_v2:
+    project_src: "{{ hashicorp_vault_dir }}"
+    state: present
+    wait: true
+    wait_timeout: 120
+
+- name: Ask Vault whether it was initialised
+  ansible.builtin.uri:
+    url: "{{ hashicorp_vault_url }}/v1/sys/init"
+  register: hashicorp_vault_init_status
+  until: hashicorp_vault_init_status.status == 200
+  retries: 20
+  delay: 3
+
+# Once, on an empty Vault: one unseal key (one person runs this machine) and
+# the root token, kept encrypted with Ansible Vault outside the repository.
+- name: Initialise Vault
+  when: not hashicorp_vault_init_status.json.initialized
+  block:
+    - name: Initialise Vault, with one unseal key
+      ansible.builtin.uri:
+        url: "{{ hashicorp_vault_url }}/v1/sys/init"
+        method: PUT
+        body_format: json
+        body:
+          secret_shares: 1
+          secret_threshold: 1
+      register: hashicorp_vault_init
+      changed_when: true
+      no_log: true
+
+    - name: Create the folder for the unseal key
+      ansible.builtin.file:
+        path: "{{ hashicorp_vault_init_file | dirname }}"
+        state: directory
+        mode: "0700"
+
+    - name: Keep the unseal key and the root token, encrypted with Ansible Vault
+      ansible.builtin.copy:
+        dest: "{{ hashicorp_vault_init_file }}"
+        mode: "0600"
+        content: >-
+          {{ {'hashicorp_vault_unseal_key': hashicorp_vault_init.json['keys_base64'][0],
+              'hashicorp_vault_root_token': hashicorp_vault_init.json['root_token']}
+             | to_nice_yaml
+             | ansible.builtin.vault(lookup('ansible.builtin.file', hashicorp_vault_password_file), vault_id='default') }}
+      no_log: true
+
+- name: Read the unseal key and the root token
+  ansible.builtin.include_vars:
+    file: "{{ hashicorp_vault_init_file }}"
+  no_log: true
+
+- name: Ask Vault whether it is sealed
+  ansible.builtin.uri:
+    url: "{{ hashicorp_vault_url }}/v1/sys/seal-status"
+  register: hashicorp_vault_seal
+
+- name: Unseal Vault
+  ansible.builtin.uri:
+    url: "{{ hashicorp_vault_url }}/v1/sys/unseal"
+    method: PUT
+    body_format: json
+    body:
+      key: "{{ hashicorp_vault_unseal_key }}"
+  when: hashicorp_vault_seal.json.sealed
+  changed_when: true
+  no_log: true
+
+# Everything below as root, through the collection's modules (which never
+# print the token).
+- name: Set Vault up
+  module_defaults:
+    group/community.hashi_vault.vault:
+      url: "{{ hashicorp_vault_url }}"
+      auth_method: token
+      token: "{{ hashicorp_vault_root_token }}"
+  block:
+    - name: List the secrets engines, login methods and audit logs
+      community.hashi_vault.vault_read:
+        path: "sys/{{ item }}"
+      loop: [mounts, auth, audit]
+      register: hashicorp_vault_enabled
+
+    - name: Keep the secrets in a key-value store (KV version 2) at secret/
+      community.hashi_vault.vault_write:
+        path: sys/mounts/secret
+        data:
+          type: kv
+          options:
+            version: "2"
+      when: "'secret/' not in hashicorp_vault_enabled.results[0].data.data"
+
+    - name: Let programs log in with a role ID and a secret ID (AppRole)
+      community.hashi_vault.vault_write:
+        path: sys/auth/approle
+        data:
+          type: approle
+      when: "'approle/' not in hashicorp_vault_enabled.results[1].data.data"
+
+    - name: Record every request to Vault in an audit log
+      community.hashi_vault.vault_write:
+        path: sys/audit/file
+        data:
+          type: file
+          options:
+            file_path: /vault/logs/audit.log
+      when: "'file/' not in hashicorp_vault_enabled.results[2].data.data"
+
+    - name: Read the policies in Vault
+      community.hashi_vault.vault_read:
+        path: "sys/policies/acl/{{ item.policy }}"
+      loop: "{{ hashicorp_vault_approles }}"
+      loop_control:
+        label: "{{ item.policy }}"
+      register: hashicorp_vault_policies
+      failed_when: false
+
+    - name: Write the policies that differ from vault/policies/
+      community.hashi_vault.vault_write:
+        path: "sys/policies/acl/{{ item.item.policy }}"
+        data:
+          policy: "{{ lookup('ansible.builtin.file', hashicorp_vault_dir ~ '/policies/' ~ item.item.policy ~ '.hcl') }}"
+      loop: "{{ hashicorp_vault_policies.results }}"
+      loop_control:
+        label: "{{ item.item.policy }}"
+      when: >-
+        (item.data.data.policy | default('') | trim)
+        != (lookup('ansible.builtin.file', hashicorp_vault_dir ~ '/policies/' ~ item.item.policy ~ '.hcl') | trim)
+
+    - name: Create a login for Ansible and one for Jenkins, each with its one policy
+      community.hashi_vault.vault_write:
+        path: "auth/approle/role/{{ item.name }}"
+        data:
+          token_policies: ["{{ item.policy }}"]
+          token_ttl: 20m
+          token_max_ttl: 1h
+      loop: "{{ hashicorp_vault_approles }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false   # the same settings written again
+
+    - name: Read each login's role ID
+      community.hashi_vault.vault_read:
+        path: "auth/approle/role/{{ item.name }}/role-id"
+      loop: "{{ hashicorp_vault_approles }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: hashicorp_vault_role_ids
+
+    - name: Give each login the role ID kept in Ansible Vault
+      community.hashi_vault.vault_write:
+        path: "auth/approle/role/{{ item.item.name }}/role-id"
+        data:
+          role_id: "{{ item.item.role_id }}"
+      loop: "{{ hashicorp_vault_role_ids.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: item.data.data.role_id != item.item.role_id
+      no_log: true
+
+    - name: Try each login's secret ID
+      community.hashi_vault.vault_login:
+        auth_method: approle
+        role_id: "{{ item.role_id }}"
+        secret_id: "{{ item.secret_id }}"
+      loop: "{{ hashicorp_vault_approles }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: hashicorp_vault_logins
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Register the secret ID kept in Ansible Vault where it does not work yet
+      community.hashi_vault.vault_write:
+        path: "auth/approle/role/{{ item.item.name }}/custom-secret-id"
+        data:
+          secret_id: "{{ item.item.secret_id }}"
+      loop: "{{ hashicorp_vault_logins.results }}"
+      when: item.login is not defined
+      no_log: true
+
+    - name: Look for the secrets
+      community.hashi_vault.vault_kv2_get:
+        engine_mount_point: secret
+        path: "{{ item }}"
+      loop: "{{ hashicorp_vault_generated.keys() | list + ['object-store/dockerhub'] }}"
+      register: hashicorp_vault_secrets
+      failed_when: false
+      no_log: true
+
+    - name: Create the secrets that do not exist yet
+      community.hashi_vault.vault_kv2_write:
+        engine_mount_point: secret
+        path: "{{ item.item }}"
+        data: "{{ hashicorp_vault_seed[item.item] | default(hashicorp_vault_generated[item.item]) }}"
+      loop: "{{ hashicorp_vault_secrets.results[:-1] }}"
+      when: item.secret is not defined
+      no_log: true
+
+- name: Check that Ansible's login reads its secrets, and is refused the rest
+  module_defaults:
+    group/community.hashi_vault.vault:
+      url: "{{ hashicorp_vault_url }}"
+      auth_method: approle
+      role_id: "{{ hashicorp_vault_ansible_role_id }}"
+      secret_id: "{{ hashicorp_vault_ansible_secret_id }}"
+  block:
+    - name: Read the API keys as Ansible
+      community.hashi_vault.vault_kv2_get:
+        engine_mount_point: secret
+        path: object-store/api-keys
+      register: hashicorp_vault_as_ansible
+      no_log: true
+
+    - name: Try to read the Docker Hub login as Ansible
+      community.hashi_vault.vault_kv2_get:
+        engine_mount_point: secret
+        path: object-store/dockerhub
+      register: hashicorp_vault_denied
+      failed_when: false
+      no_log: true
+
+    - name: Ansible's login must read the API keys and nothing else
+      ansible.builtin.assert:
+        that:
+          - hashicorp_vault_as_ansible.secret.keys() | sort == ['admin', 'client1', 'client2']
+          - hashicorp_vault_denied.secret is not defined
+          - "'permission denied' in hashicorp_vault_denied.msg | default('') | lower"
+        quiet: true
+
+- name: Say whether the Docker Hub login is in Vault
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'The Docker Hub login is in Vault (secret/object-store/dockerhub).'
+         if hashicorp_vault_secrets.results[-1].secret is defined else
+         'The Docker Hub login is NOT in Vault yet, so Jenkins cannot push: run
+          ansible-playbook vault-dockerhub.yml --vault-password-file ~/.ansible/vault-pass-object-store' }}

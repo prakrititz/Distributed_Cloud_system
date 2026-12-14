@@ -1,0 +1,38 @@
+# HashiCorp Vault on this machine (vault/docker-compose.yml): where the object
+# store's secrets live. The AppRole logins below come from group_vars (their
+# role and secret IDs are kept in Ansible Vault).
+hashicorp_vault_repo_root: "{{ playbook_dir | dirname }}"
+hashicorp_vault_dir: "{{ hashicorp_vault_repo_root }}/vault"
+hashicorp_vault_url: http://127.0.0.1:8200
+
+# Written once, when Vault is initialised: the unseal key and the root token,
+# encrypted with the Ansible Vault password (never in git).
+hashicorp_vault_init_file: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ansible/hashicorp-vault/init.yml"
+hashicorp_vault_password_file: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ansible/vault-pass-object-store"
+
+# Who logs in, and what each may read (vault/policies/<policy>.hcl).
+hashicorp_vault_approles:
+  - name: object-store-ansible
+    policy: object-store-ansible
+    role_id: "{{ hashicorp_vault_ansible_role_id }}"
+    secret_id: "{{ hashicorp_vault_ansible_secret_id }}"
+  - name: object-store-jenkins
+    policy: object-store-jenkins
+    role_id: "{{ hashicorp_vault_jenkins_role_id }}"
+    secret_id: "{{ hashicorp_vault_jenkins_secret_id }}"
+
+# Secrets created when they do not exist yet, with new random values. Values
+# given in hashicorp_vault_seed (path: {key: value}) win: a one-off, to move
+# existing secrets in. The Docker Hub login is never generated: a person puts
+# it in (vault-dockerhub.yml).
+hashicorp_vault_seed: {}
+hashicorp_vault_generated:
+  object-store/api-keys:
+    client1: "{{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}"
+    client2: "{{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}"
+    admin: "{{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}"
+  object-store/elk:
+    elastic_password: "{{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}"
+    kibana_system_password: "{{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}"
+    logstash_writer_password: "{{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}"
+    kibana_encryption_key: "{{ lookup('ansible.builtin.password', '/dev/null', length=64, chars=['hexdigits']) | lower }}"

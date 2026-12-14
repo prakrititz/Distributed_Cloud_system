@@ -1,0 +1,14 @@
+galaxy_info:
+  role_name: hashicorp_vault
+  author: Ansh Gupta
+  description: >-
+    HashiCorp Vault for the object store's secrets: started, initialised once,
+    unsealed, KV secrets, an audit log, and one read-only AppRole each for
+    Ansible and Jenkins
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions: [all]
+# Needs Docker (the docker role; site.yml runs it first).
+dependencies: []

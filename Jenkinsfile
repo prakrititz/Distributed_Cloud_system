@@ -10,8 +10,9 @@
 // Docker and Ansible on this machine. Reports are archived with each build.
 //
 // Credentials (Manage Jenkins > Credentials):
-//   dockerhub-creds      username + password (access token) for Docker Hub
-//   ansible-vault-pass   secret file: the Ansible Vault password
+//   vault-approle-jenkins  Vault App Role Credential: Jenkins' login to
+//                          HashiCorp Vault, which holds the Docker Hub login
+//   ansible-vault-pass     secret file: the Ansible Vault password
 pipeline {
     agent any
 
@@ -184,11 +185,18 @@ pipeline {
 
         stage('Push') {
             steps {
-                // exactly the images that were scanned; the Docker login is
-                // kept for this step only, never in Jenkins' home
-                withCredentials([usernamePassword(credentialsId: 'dockerhub-creds',
-                                                  usernameVariable: 'DOCKERHUB_USER',
-                                                  passwordVariable: 'DOCKERHUB_TOKEN')]) {
+                // exactly the images that were scanned. The Docker Hub login
+                // comes from HashiCorp Vault, read with Jenkins' own AppRole
+                // (it may read this and nothing else), and is kept for this
+                // step only, never in Jenkins' home; the plugin masks it in
+                // the log
+                withVault(configuration: [vaultUrl: 'http://127.0.0.1:8200',
+                                          vaultCredentialId: 'vault-approle-jenkins',
+                                          engineVersion: 2,
+                                          failIfNotFound: true],
+                          vaultSecrets: [[path: 'secret/object-store/dockerhub', engineVersion: 2,
+                                          secretValues: [[envVar: 'DOCKERHUB_USER', vaultKey: 'username'],
+                                                         [envVar: 'DOCKERHUB_TOKEN', vaultKey: 'token']]]]) {
                     sh '''
                         export DOCKER_CONFIG="$WORKSPACE@tmp/docker"
                         trap 'docker logout >/dev/null 2>&1; rm -rf "$DOCKER_CONFIG"' EXIT

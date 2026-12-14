@@ -104,7 +104,14 @@ def test_groovy_never_interpolates_into_a_shell_step():
 
 def test_docker_hub_login_is_kept_out_of_the_log_and_jenkins_home():
     push = stage("Push")
-    assert "usernamePassword(credentialsId: 'dockerhub-creds'" in push
+    # read from HashiCorp Vault with Jenkins' own login, not kept in Jenkins
+    assert "withVault(configuration: [vaultUrl: 'http://127.0.0.1:8200'" in push
+    assert "vaultCredentialId: 'vault-approle-jenkins'" in push
+    assert "failIfNotFound: true" in push
+    assert "path: 'secret/object-store/dockerhub', engineVersion: 2" in push
+    assert "[envVar: 'DOCKERHUB_USER', vaultKey: 'username']" in push
+    assert "[envVar: 'DOCKERHUB_TOKEN', vaultKey: 'token']" in push
+    assert "dockerhub-creds" not in JENKINSFILE
     assert "--password-stdin" in push and not re.search(r"docker login[^\n]*\s-p\s", push)
     assert 'DOCKER_CONFIG="$WORKSPACE@tmp/docker"' in push
     assert re.search(r"trap '.*docker logout.*rm -rf \"\$DOCKER_CONFIG\"' EXIT", push)
