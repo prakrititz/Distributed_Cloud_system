@@ -7,9 +7,10 @@ object_store_overlay_dir: "{{ object_store_repo_root }}/.deploy"
 object_store_namespace: object-store
 
 # Which build to run: -e image_tag=<tag> (Jenkins passes <build>-<commit>).
-# Without it, the tag written in k8s/kustomization.yaml.
+# Without it, the version running now stays (so site.yml never undoes a
+# deploy); on an empty cluster, the tag written in k8s/kustomization.yaml.
 object_store_base_tag: "{{ (lookup('ansible.builtin.file', object_store_base_dir ~ '/kustomization.yaml') | from_yaml)['images'][0]['newTag'] }}"
-object_store_image_tag: "{{ image_tag | default(object_store_base_tag, true) }}"
+object_store_image_tag: "{{ image_tag | default(object_store_previous_tag, true) | default(object_store_base_tag, true) }}"
 object_store_registry: anshgupta0310
 object_store_images:
   - controller

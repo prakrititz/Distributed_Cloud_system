@@ -1,3 +1,16 @@
+- name: Find the version running now
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    name: controller
+    namespace: "{{ object_store_namespace }}"
+  register: object_store_running
+
+- name: Remember it (to roll back to, and to keep when no tag is given)
+  ansible.builtin.set_fact:
+    object_store_previous_tag: >-
+      {{ (object_store_running.resources[0].spec.template.spec.containers[0].image.split(':') | last)
+         if object_store_running.resources else '' }}
+
 - name: Check the image tag and the API keys
   ansible.builtin.assert:
     that:
@@ -19,24 +32,19 @@
       {% for client, key in object_store_api_keys | dictsort %}{{ client }}={{ key }}{{ '' if loop.last else ',' }}{% endfor %}
   no_log: true
 
-- name: Find the version running now
-  kubernetes.core.k8s_info:
-    kind: Deployment
-    name: controller
-    namespace: "{{ object_store_namespace }}"
-  register: object_store_running
-
-- name: Remember it, to roll back to
-  ansible.builtin.set_fact:
-    object_store_previous_tag: >-
-      {{ (object_store_running.resources[0].spec.template.spec.containers[0].image.split(':') | last)
-         if object_store_running.resources else '' }}
-
 - name: Create the overlay directory
   ansible.builtin.file:
     path: "{{ object_store_overlay_dir }}"
     state: directory
     mode: "0755"
+
+# Written before anything changes: if this deploy fails half-way, the pipeline
+# reads it and deploys that version again.
+- name: Write down the version running now, for a rollback
+  ansible.builtin.copy:
+    dest: "{{ object_store_overlay_dir }}/rollback-tag"
+    content: "{{ object_store_previous_tag }}\n"
+    mode: "0644"
 
 - name: Write the overlay for this deployment
   ansible.builtin.template:

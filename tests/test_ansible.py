@@ -186,7 +186,8 @@ def test_deploy_refuses_to_run_without_a_tag():
 
 
 def test_the_role_refuses_dirty_and_malformed_tags():
-    check = tasks("object_store")[0]["ansible.builtin.assert"]["that"]
+    check = next(t for t in tasks("object_store")
+                 if t["name"] == "Check the image tag and the API keys")["ansible.builtin.assert"]["that"]
     assert any("-dirty" in c for c in check)
     assert any("match(" in c for c in check)
     pattern = re.search(r"match\('([^']+)'\)", " ".join(check)).group(1)
@@ -248,3 +249,22 @@ def test_the_new_controller_image_is_pulled_before_the_controller_is_replaced():
     assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
     # a tag that cannot be pulled stops the deploy, with the old version running
     assert any("ansible.builtin.fail" in t for t in pull["rescue"])
+
+
+def test_the_version_to_roll_back_to_is_written_before_anything_changes():
+    names = [t["name"] for t in tasks("object_store")]
+    write = next(t for t in tasks("object_store") if "for a rollback" in t["name"])
+    assert write["ansible.builtin.copy"]["dest"].endswith("/rollback-tag")
+    assert "object_store_previous_tag" in write["ansible.builtin.copy"]["content"]
+    first_change = min(names.index(n) for n in names if n.startswith(("Create the namespace", "Store the API keys",
+                                                                       "Pull the new controller", "Apply the manifests")))
+    assert names.index(write["name"]) < first_change
+
+
+def test_without_a_tag_the_running_version_stays():
+    # site.yml (run by hand, with no tag) must never undo what Jenkins deployed
+    default = load("roles", "object_store", "defaults", "main.yml")["object_store_image_tag"]
+    assert default.index("image_tag") < default.index("object_store_previous_tag") < default.index("object_store_base_tag")
+    names = [t["name"] for t in tasks("object_store")]
+    assert names[0] == "Find the version running now"
+    assert names.index("Check the image tag and the API keys") > 1

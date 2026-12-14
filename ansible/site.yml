@@ -7,7 +7,8 @@
 # Jenkins). Everything that needs sudo is tagged "sudo", so on a machine that
 # is already set up, --skip-tags sudo runs without it.
 #
-# Deploys the tag in k8s/kustomization.yaml unless -e image_tag=... is given.
+# Keeps the version that runs now unless -e image_tag=... is given (on an
+# empty cluster: the tag in k8s/kustomization.yaml).
 - name: Prepare the host
   hosts: local
   gather_facts: true

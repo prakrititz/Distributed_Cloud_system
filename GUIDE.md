@@ -476,7 +476,7 @@ localhost.
 
 | Playbook | Runs | For |
 |---|---|---|
-| `site.yml` | roles `common`, `docker`, `minikube`, `object_store` | a machine from scratch, by hand |
+| `site.yml` | roles `common`, `docker`, `minikube`, `object_store` | a machine from scratch, by hand; keeps the version running now unless `-e image_tag=...` |
 | `deploy.yml` | role `object_store` | one build; Jenkins runs it after pushing the images |
 
 | Role | What it does |
@@ -527,6 +527,44 @@ ansible-vault edit group_vars/all/vault.yml $V                  # change them: t
 - Run twice with the same tag, a deploy changes nothing.
 - `ansible-lint` passes with the strictest profile (`production`;
   `ansible/.ansible-lint`).
+
+## 7d. The Jenkins pipeline
+
+`Jenkinsfile` runs on every push to the `spe` branch (the GitHub webhook
+calls Jenkins). Each gate must pass before the next stage runs, so nothing
+that fails a check is ever pushed or deployed.
+
+| Stage | Tool (pinned, in a container) | Fails the build when |
+|---|---|---|
+| Checkout | git | the tag of this build is `<build number>-<commit>` |
+| Secret scan | gitleaks, every commit | a secret is found (`.gitleaks.toml` allows only the documented `*-dev-key` examples) |
+| Static checks (in parallel) | bandit; hadolint; ansible-lint; pip-audit | Python issue of medium or high severity; Dockerfile warning; any ansible-lint rule (`production`); a known vulnerability in a pinned package |
+| Unit tests, Cluster tests | pytest on Python 3.11, JUnit reports | any test fails (`scripts/ci-test.sh` runs the same thing by hand) |
+| Build images | `scripts/build-images.sh` with the newest base images | a build fails |
+| Image scan | Trivy, all four images | a CRITICAL vulnerability that has a fix (HIGH ones are reported) |
+| Push | `build-images.sh --push-only` | the push fails; what is pushed is exactly what was scanned |
+| Deploy | `ansible-playbook deploy.yml` | the rollout or the smoke test fails: the previous version is deployed again |
+
+Every build archives its reports (`reports/`: gitleaks, bandit, hadolint,
+pip-audit, Trivy, JUnit) and `.deploy/deployed.json`.
+
+**What Jenkins needs.**
+- Plugins: Pipeline, Git, GitHub, Credentials Binding, JUnit, Timestamper.
+- Credentials:
+  - `dockerhub-creds`: username and password. The password should be a
+    Docker Hub access token.
+  - `ansible-vault-pass`: a secret file holding the Ansible Vault password.
+- On this machine: the `jenkins` user in the `docker` group, Ansible, and a
+  kubeconfig. `site.yml` sets all of these up.
+- The job: Pipeline from SCM, branch `*/spe`, script path `Jenkinsfile`,
+  "GitHub hook trigger for GITScm polling". GitHub's webhook points at
+  `https://<public address of Jenkins>/github-webhook/` (content type JSON,
+  push events).
+
+```bash
+scripts/ci-test.sh "not cluster" reports/junit-unit.xml    # the unit test stage, by hand
+scripts/ci-test.sh "" reports/junit.xml                     # all tests, as in CI
+```
 
 ## 8. Run the tests
 

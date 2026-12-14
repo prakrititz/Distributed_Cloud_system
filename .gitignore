@@ -36,3 +36,5 @@ downloads/
 
 # the overlay Ansible writes for each deployment (ansible/roles/object_store)
 .deploy/
+# reports written by the Jenkins pipeline and scripts/ci-test.sh
+reports/

@@ -1,0 +1,15 @@
+# gitleaks: the secret scan of every commit (the Jenkins pipeline's first
+# gate). All of gitleaks' own rules apply, with one exception below.
+title = "object store"
+
+[extend]
+useDefault = true
+
+# The example keys of the local Docker Compose setup are documented on purpose
+# (README, GUIDE, docker-compose.yml) and are not accepted by the deployed
+# store, whose keys come from Ansible Vault. Only these exact values are
+# allowed; any other key found anywhere still fails the build.
+[[allowlists]]
+description = "documented example keys of the local Docker Compose setup"
+regexTarget = "secret"
+regexes = ['''^(client1|client2|admin)-dev-key$''']
