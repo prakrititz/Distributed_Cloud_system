@@ -18,6 +18,50 @@ orphan cleanup, persistent metadata, and a Docker Compose deployment.
 
 **To run it and try everything yourself, see [GUIDE.md](GUIDE.md).**
 
+## DevOps and DevSecOps (CSE 816 final project, branch `spe`)
+
+On this branch the store is built, tested, scanned, deployed and watched by a
+complete pipeline. A push to `spe` reaches Jenkins through a GitHub webhook,
+and nobody acts after that:
+
+1. **Checks**: gitleaks over the whole history, bandit, hadolint,
+   ansible-lint (production profile) and pip-audit.
+2. **Tests**: about 900 pytest tests, unit and multi-process cluster tests.
+3. **Images**: five images tagged `<build>-<commit>`, scanned with Trivy
+   (a fixable CRITICAL vulnerability stops the build), then pushed to
+   Docker Hub.
+4. **Deploy**: Ansible rolls the new version out to Kubernetes without
+   downtime, with every secret read from HashiCorp Vault.
+5. **Chaos gate**: a storage worker is taken down for 20 s under the new
+   version; if a single byte is lost, every workload is rolled back.
+
+Kubernetes (minikube) runs the store with network policies, Pod Security
+`restricted` and autoscaling (HPA). Every service logs JSON to the ELK stack,
+and Kibana shows an operations and a security dashboard, with deploys, gates
+and rollbacks marked on them. Uploads are scanned for malware and leaked
+secrets, and what is found is blocked.
+
+| Part | Where | How to use it |
+|---|---|---|
+| Jenkins pipeline | [`Jenkinsfile`](Jenkinsfile) | [GUIDE 7d](GUIDE.md#7d-the-jenkins-pipeline) |
+| Kubernetes | [`k8s/`](k8s) | [GUIDE 7b](GUIDE.md#7b-run-it-on-kubernetes-minikube) |
+| Ansible (roles, playbooks) | [`ansible/`](ansible) | [GUIDE 7c](GUIDE.md#7c-deploy-with-ansible) |
+| ELK and Kibana | [`elk/`](elk) | [GUIDE 7e](GUIDE.md#7e-logs-in-kibana-elk) |
+| HashiCorp Vault | [`vault/`](vault) | [GUIDE 7f](GUIDE.md#7f-secrets-in-hashicorp-vault) |
+| Autoscaling, load tests | [`k8s/autoscaling.yaml`](k8s/autoscaling.yaml), [`loadtest/`](loadtest) | [GUIDE 7g](GUIDE.md#7g-autoscaling-and-load-tests) |
+| Upload scanner | [`scanner/`](scanner) | [GUIDE 7h](GUIDE.md#7h-upload-scanning) |
+| Chaos gate, rollback | [`scripts/chaos_gate.py`](scripts/chaos_gate.py), [`ansible/rollback.yml`](ansible/rollback.yml) | [GUIDE 7i](GUIDE.md#7i-the-chaos-gate-and-automatic-rollback) |
+
+The images are on Docker Hub:
+[controller](https://hub.docker.com/r/anshgupta0310/object-store-controller),
+[worker](https://hub.docker.com/r/anshgupta0310/object-store-worker),
+[web](https://hub.docker.com/r/anshgupta0310/object-store-web),
+[scanner](https://hub.docker.com/r/anshgupta0310/object-store-scanner) and
+[client](https://hub.docker.com/r/anshgupta0310/object-store-client).
+
+The original store (Docker Compose, the client and the demonstrations below)
+works as before.
+
 ### Quick start
 
 ```powershell
