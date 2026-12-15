@@ -1,0 +1,62 @@
+# The chaos gate: proves that the version deploy.yml just deployed survives
+# losing a storage worker (scripts/chaos_gate.py: upload a file, kill the
+# worker pod that holds most of it, check every byte while it is gone, and
+# that both copies are back afterwards). Jenkins runs it after the Deploy
+# stage; if it fails, Jenkins runs rollback.yml.
+#
+#     cd ansible
+#     ansible-playbook chaos-gate.yml --vault-password-file <file>
+#     ansible-playbook chaos-gate.yml -e chaos_drill=true ...   # fails on purpose
+#
+# It tests what .deploy/deployed.json says was deployed, as the admin client
+# (its key comes from Vault and reaches the script only through its
+# environment). The result is in reports/chaos.json and marked in Kibana.
+- name: Chaos gate
+  hosts: local
+  gather_facts: false
+  vars:
+    chaos_repo_root: "{{ playbook_dir | dirname }}"
+    chaos_deployed: "{{ lookup('ansible.builtin.file', chaos_repo_root ~ '/.deploy/deployed.json') | from_json }}"
+    chaos_report: "{{ chaos_repo_root }}/reports/chaos.json"
+    chaos_admin_client: admin
+    chaos_namespace: object-store
+    # true: kill both copies of a chunk, so the gate fails (to try the rollback)
+    chaos_drill: false
+  environment:
+    PATH: "{{ lookup('ansible.builtin.env', 'PATH') }}:/usr/local/bin:/snap/bin"
+  tasks:
+    - name: Run the gate against {{ chaos_deployed.image_tag }}
+      ansible.builtin.command:
+        argv: >-
+          {{ [ansible_python_interpreter | default('python3'), chaos_repo_root ~ '/scripts/chaos_gate.py',
+              '--url', chaos_deployed.url, '--version', chaos_deployed.image_tag,
+              '--namespace', chaos_namespace, '--report', chaos_report]
+             + (['--drill'] if chaos_drill | bool else []) }}
+      environment:
+        OBJSTORE_KEY: "{{ object_store_api_keys[chaos_admin_client] }}"
+      register: chaos_gate
+      changed_when: false
+      failed_when: false
+
+    - name: What the gate saw
+      ansible.builtin.debug:
+        msg: "{{ chaos_gate.stdout_lines + chaos_gate.stderr_lines }}"
+
+    - name: Mark the result in Kibana
+      ansible.builtin.include_role:
+        name: deploy_marker
+      vars:
+        deploy_marker_event: "{{ 'chaos.passed' if chaos_gate.rc == 0 else 'chaos.failed' }}"
+        deploy_marker_version: "{{ chaos_deployed.image_tag }}"
+        deploy_marker_from: "{{ chaos_deployed.previous_image_tag }}"
+        deploy_marker_message: >-
+          {{ 'Chaos gate ' ~ ('passed' if chaos_gate.rc == 0 else 'FAILED') ~ ' for ' ~ chaos_deployed.image_tag
+             ~ (' (drill)' if chaos_drill | bool else '') }}
+        deploy_marker_reason: >-
+          {{ chaos_gate.stdout_lines | select('match', '^FAILED') | first | default('') }}
+
+    - name: Stop if it failed (Jenkins then rolls back)
+      ansible.builtin.assert:
+        that: chaos_gate.rc == 0
+        fail_msg: "The chaos gate failed for {{ chaos_deployed.image_tag }}: roll back with rollback.yml"
+        success_msg: "The chaos gate passed for {{ chaos_deployed.image_tag }}"

@@ -40,8 +40,14 @@ def yaml_files():
                 yield os.path.relpath(path, ANSIBLE)
 
 
-def tasks(role):
-    return load("roles", role, "tasks", "main.yml")
+def tasks(role, name="main.yml"):
+    """A role's tasks, with the files it includes (include_tasks) in place."""
+    found = []
+    for t in load("roles", role, "tasks", name) or []:
+        found.append(t)
+        if "ansible.builtin.include_tasks" in t:
+            found.extend(tasks(role, t["ansible.builtin.include_tasks"]))
+    return found
 
 
 def all_tasks():

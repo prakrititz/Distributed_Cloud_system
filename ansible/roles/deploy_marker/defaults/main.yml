@@ -1,0 +1,26 @@
+# A marker is one document in Elasticsearch, shaped like the services' own log
+# lines (app.*), in the index Logstash writes the day's logs to. Kibana draws
+# every marker as a line on the operations dashboard's charts.
+#
+# Set by the caller:
+#   deploy_marker_event    deploy.done, deploy.rolled_back, chaos.passed or chaos.failed
+#   deploy_marker_version  the version running after the event
+#   deploy_marker_from     the version it replaced (optional)
+#   deploy_marker_message  one line for people
+#   deploy_marker_reason   why, for a failure or a rollback (optional)
+deploy_marker_from: ""
+deploy_marker_reason: ""
+deploy_marker_level: "{{ 'error' if deploy_marker_event in ['chaos.failed', 'deploy.rolled_back'] else 'info' }}"
+
+deploy_marker_elasticsearch_url: http://127.0.0.1:9200
+deploy_marker_index_prefix: objstore-logs-
+
+# Written as Logstash's own user, which may only add documents to the store's
+# log indices (elk/elasticsearch/logstash-writer-role.json); its password comes
+# from Vault (group_vars).
+deploy_marker_user: logstash_writer
+deploy_marker_password: "{{ elk_logstash_writer_password }}"
+
+# The Jenkins build, if this runs in one
+deploy_marker_build: "{{ lookup('ansible.builtin.env', 'BUILD_NUMBER') }}"
+deploy_marker_build_url: "{{ lookup('ansible.builtin.env', 'BUILD_URL') }}"

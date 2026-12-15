@@ -1,0 +1,69 @@
+# Checks that object_store_image_tag is what answers through the Ingress: the
+# controller, the web page and every worker. Sets object_store_address.
+# Used after a deploy (main.yml) and after a rollback (ansible/rollback.yml).
+- name: Find the Ingress address
+  kubernetes.core.k8s_info:
+    kind: Ingress
+    name: object-store
+    namespace: "{{ object_store_namespace }}"
+  register: object_store_ingress
+  until: >-
+    object_store_ingress.resources | length > 0
+    and object_store_ingress.resources[0].status.loadBalancer.ingress | default([]) | length > 0
+  retries: 60
+  delay: 2
+  when: not object_store_url
+
+- name: Work out the store's address
+  ansible.builtin.set_fact:
+    object_store_address: >-
+      {{ object_store_url if object_store_url else
+         'http://' ~ (object_store_ingress.resources[0].status.loadBalancer.ingress[0].ip
+                      | default(object_store_ingress.resources[0].status.loadBalancer.ingress[0].hostname)) }}
+
+- name: Check that the controller answers with the new version
+  ansible.builtin.uri:
+    url: "{{ object_store_address }}/version"
+  register: object_store_controller_version
+  until: (object_store_controller_version.json | default({})).version | default('') == object_store_image_tag
+  retries: 30
+  delay: 2
+
+- name: Check that the web page is the new version
+  ansible.builtin.uri:
+    url: "{{ object_store_address }}/web-version"
+  register: object_store_web_version
+  until: (object_store_web_version.json | default({})).version | default('') == object_store_image_tag
+  retries: 30
+  delay: 2
+
+- name: Ask the controller for its workers
+  ansible.builtin.uri:
+    url: "{{ object_store_address }}/api/v1/nodes"
+    headers:
+      Authorization: "Bearer {{ object_store_api_keys[object_store_admin_client] }}"
+  register: object_store_nodes
+  until: >-
+    object_store_nodes.json | default([])
+    | selectattr('alive') | selectattr('version', 'eq', object_store_image_tag)
+    | list | length >= object_store_workers
+  retries: 30
+  delay: 2
+  failed_when: false
+  no_log: true   # the request carries the admin key
+
+- name: Check that all the workers are alive and run the new version
+  ansible.builtin.assert:
+    that:
+      - object_store_nodes.status | default(0) == 200
+      - object_store_workers_ok | length >= object_store_workers
+    fail_msg: "Expected {{ object_store_workers }} workers alive at {{ object_store_image_tag }}; got: {{ object_store_workers_seen }}"
+    success_msg: "{{ object_store_workers_ok | length }} workers alive at {{ object_store_image_tag }}"
+  vars:
+    object_store_workers_seen: >-
+      {{ object_store_nodes.json | default([]) | map(attribute='node') | zip(
+           object_store_nodes.json | default([]) | map(attribute='alive'),
+           object_store_nodes.json | default([]) | map(attribute='version', default=None)) | list }}
+    object_store_workers_ok: >-
+      {{ object_store_nodes.json | default([]) | selectattr('alive')
+         | selectattr('version', 'eq', object_store_image_tag) | list }}

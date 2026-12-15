@@ -1,0 +1,387 @@
+"""The chaos gate and the automatic rollback (phase 10): scripts/chaos_gate.py
+against a fake store and a fake cluster, and the playbooks, the Jenkins
+stage and the Kibana markers checked as files. No cluster needed.
+
+The decisions they keep:
+- the gate passes only if every byte comes back while a worker is gone, the
+  worker returns at the new version, and every chunk has both copies again
+- the test file is deleted whatever happens; the API key is never printed
+- a drill fails the gate for a real reason (both copies of a chunk killed)
+- a failed gate rolls back with `kubectl rollout undo`, only the workloads at
+  the failed version, and checks the old version answers afterwards
+- every deploy, gate and rollback is marked in Kibana, written with Logstash's
+  own least-privileged user, and a marker that cannot be written never fails
+  a deploy
+"""
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import re
+
+import pytest
+import yaml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def read(*parts):
+    with open(os.path.join(ROOT, *parts), encoding="utf-8") as f:
+        return f.read()
+
+
+spec = importlib.util.spec_from_file_location("chaos_gate", os.path.join(ROOT, "scripts", "chaos_gate.py"))
+chaos = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(chaos)
+
+VERSION = "42-abc1234"
+KEY = "the-admin-key-never-printed"
+
+
+# --- fakes -------------------------------------------------------------------
+
+class FakeTime:
+    """A clock that only moves when the gate sleeps."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return 1797300000
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class FakeCluster:
+    """Four worker pods. A killed pod is gone at once; it is recreated (new
+    uid) after `restart` seconds, unless it never comes back."""
+
+    def __init__(self, clock, store, restart=10.0, comes_back=True):
+        self.clock, self.store, self.restart, self.comes_back = clock, store, restart, comes_back
+        self.uids = {f"worker-{i}": f"uid-{i}-0" for i in range(4)}
+        self.killed_at = {}
+        self.killed = []
+
+    def pod(self, name):
+        if name in self.killed_at:
+            if not self.comes_back or self.clock.now < self.killed_at[name] + self.restart:
+                return None, False
+            del self.killed_at[name]
+            n = int(self.uids[name].rsplit("-", 1)[1]) + 1
+            self.uids[name] = self.uids[name].rsplit("-", 1)[0] + f"-{n}"
+            self.store.down.discard(name)
+        return self.uids[name], True
+
+    def kill(self, name):
+        self.killed.append(name)
+        self.killed_at[name] = self.clock.now
+        self.store.down.add(name)
+
+
+class FakeStore:
+    """The store: three chunks, two copies each. A chunk can be read while at
+    least one of its copies is on a worker that is up."""
+
+    url = "http://store"
+
+    def __init__(self, clock, heal=True, corrupt=False, version=VERSION):
+        self.clock, self.heal, self.corrupt, self.running = clock, heal, corrupt, version
+        self.down = set()
+        self.data = None
+        self.deleted = []
+        self.replicas = {0: ["worker-2", "worker-1"], 1: ["worker-3", "worker-0"], 2: ["worker-2", "worker-3"]}
+
+    def version(self):
+        return self.running
+
+    def nodes(self):
+        return [{"node": f"worker-{i}", "alive": f"worker-{i}" not in self.down, "version": self.running}
+                for i in range(4)]
+
+    def upload(self, name, data):
+        self.data = data
+        return {"object_id": "obj-1"}
+
+    def metadata(self, object_id):
+        return {"object_id": object_id, "size": len(self.data), "chunk_count": 3, "copies_per_chunk": 2,
+                "checksum": hashlib.sha256(self.data).hexdigest(),
+                "chunks": [{"index": i, "replicas": r} for i, r in self.replicas.items()]}
+
+    def download(self, object_id):
+        for i, replicas in self.replicas.items():
+            if all(r in self.down for r in replicas):
+                raise chaos.GateFailed(f"GET /api/v1/objects/{object_id}: HTTP 503: No good copy of chunk {i}")
+        return self.data[:-1] + b"x" if self.corrupt else self.data
+
+    def replication(self):
+        healthy = self.heal and not self.down
+        return {"chunks": [{"object_id": "obj-1", "index": i, "status": "healthy" if healthy else "under_replicated"}
+                           for i in range(3)]}
+
+    def delete(self, object_id):
+        self.deleted.append(object_id)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = FakeTime()
+    monkeypatch.setattr(chaos, "time", fake)
+    return fake
+
+
+def run_gate(clock, store=None, cluster=None, **kwargs):
+    store = store or FakeStore(clock)
+    cluster = cluster or FakeCluster(clock, store)
+    out = io.StringIO()
+    gate = chaos.Gate(store, cluster, VERSION, size=3000, out=out, **kwargs)
+    passed = gate.run()
+    return passed, gate, store, cluster, out.getvalue()
+
+
+# --- the gate ----------------------------------------------------------------
+
+def test_a_healthy_store_passes_every_step(clock):
+    passed, gate, store, cluster, out = run_gate(clock)
+    assert passed, out
+    assert [s["step"] for s in gate.steps] == [
+        "store ready", "upload a test file", "kill a worker", "download while the worker is gone",
+        "download while the controller counts it down", "the worker comes back", "both copies restored",
+        "download after healing"]
+    assert all(s["ok"] for s in gate.steps)
+    assert gate.report["passed"] is True and "PASSED" in out
+
+
+def test_it_kills_the_worker_that_holds_most_of_the_file(clock):
+    _, gate, _, cluster, _ = run_gate(clock)
+    assert cluster.killed == ["worker-2"]          # holds chunks 0 and 2
+    assert gate.report["killed"] == ["worker-2"]
+
+
+def test_holders_are_ordered_by_copies_then_name():
+    meta = {"chunks": [{"replicas": ["worker-3", "worker-1"]}, {"replicas": ["worker-1", "worker-0"]}]}
+    assert chaos.holders(meta) == ["worker-1", "worker-0", "worker-3"]
+
+
+def test_the_test_file_is_always_deleted(clock):
+    for store in (FakeStore(clock), FakeStore(clock, corrupt=True)):
+        run_gate(clock, store=store)
+        assert store.deleted == ["obj-1"]
+
+
+def test_a_byte_that_differs_fails_the_gate(clock):
+    passed, gate, _, _, out = run_gate(clock, store=FakeStore(clock, corrupt=True))
+    assert not passed
+    assert gate.steps[-1] == {**gate.steps[-1], "step": "download while the worker is gone", "ok": False}
+    assert "sha256" in gate.report["error"] and "FAILED" in out
+
+
+def test_a_worker_that_never_comes_back_fails_the_gate(clock):
+    store = FakeStore(clock)
+    passed, gate, _, _, _ = run_gate(clock, store=store, cluster=FakeCluster(clock, store, comes_back=False))
+    assert not passed
+    assert gate.steps[-1]["step"] == "the worker comes back"
+    assert "not within" in gate.report["error"]
+
+
+def test_copies_that_are_not_restored_fail_the_gate(clock):
+    passed, gate, _, _, _ = run_gate(clock, store=FakeStore(clock, heal=False))
+    assert not passed
+    assert gate.steps[-1]["step"] == "both copies restored"
+
+
+def test_the_wrong_version_fails_before_anything_is_uploaded(clock):
+    store = FakeStore(clock, version="41-old0000")
+    passed, gate, _, cluster, _ = run_gate(clock, store=store)
+    assert not passed
+    assert [s["step"] for s in gate.steps] == ["store ready"]
+    assert store.data is None and cluster.killed == []
+
+
+def test_the_drill_fails_for_a_real_reason(clock):
+    passed, gate, store, cluster, out = run_gate(clock, drill=True)
+    assert not passed
+    assert sorted(cluster.killed) == ["worker-1", "worker-2"]        # both copies of chunk 0
+    assert gate.steps[-1]["step"] == "download while the worker is gone"
+    assert "No good copy of chunk 0" in gate.report["error"]
+    assert "DRILL" in out and store.deleted == ["obj-1"]
+
+
+def test_object_chunks_healthy_needs_every_chunk_of_that_object():
+    report = {"chunks": [{"object_id": "a", "status": "healthy"}, {"object_id": "a", "status": "healthy"},
+                         {"object_id": "b", "status": "unavailable"}]}
+    assert chaos.object_chunks_healthy(report, "a", 2)
+    assert not chaos.object_chunks_healthy(report, "a", 3)
+    report["chunks"][1]["status"] = "under_replicated"
+    assert not chaos.object_chunks_healthy(report, "a", 2)
+
+
+def test_the_key_is_read_from_the_environment_and_never_printed(monkeypatch, capsys, tmp_path):
+    monkeypatch.delenv("OBJSTORE_KEY", raising=False)
+    with pytest.raises(SystemExit):
+        chaos.main(["--url", "http://store", "--version", VERSION])
+    assert "OBJSTORE_KEY" in capsys.readouterr().err
+
+    seen = {}
+
+    class Recorder(chaos.Gate):
+        def run(self):
+            seen["key"] = self.store.key
+            self.say("ran")
+            return True
+
+    monkeypatch.setenv("OBJSTORE_KEY", KEY)
+    monkeypatch.setattr(chaos, "Gate", Recorder)
+    report = tmp_path / "reports" / "chaos.json"
+    assert chaos.main(["--url", "http://store", "--version", VERSION, "--report", str(report)]) == 0
+    assert seen["key"] == KEY
+    assert KEY not in capsys.readouterr().out
+    assert KEY not in report.read_text()
+
+
+def test_the_gate_needs_only_the_standard_library():
+    imports = set(re.findall(r"^(?:import|from) (\w+)", read("scripts", "chaos_gate.py"), re.M))
+    assert imports <= {"argparse", "hashlib", "json", "os", "subprocess", "sys", "time", "urllib", "collections"}
+
+
+def test_the_kill_is_a_crash_not_a_tidy_stop():
+    src = read("scripts", "chaos_gate.py")
+    assert '"delete", "pod", name, "--grace-period=1"' in src
+    assert '"Cache-Control": "no-cache"' in src       # read from the workers, not the controller's cache
+
+
+def test_the_script_is_executable():
+    assert os.access(os.path.join(ROOT, "scripts", "chaos_gate.py"), os.X_OK)
+
+
+# --- the playbooks ----------------------------------------------------------
+
+def play(name):
+    return yaml.safe_load(read("ansible", name))[0]
+
+
+def tasks_by_name(p):
+    return {t["name"]: t for t in p["tasks"]}
+
+
+def test_the_gate_playbook_passes_the_key_only_through_the_environment():
+    p = play("chaos-gate.yml")
+    run = next(t for t in p["tasks"] if "ansible.builtin.command" in t)
+    assert "OBJSTORE_KEY" in run["environment"]
+    assert "api_keys" not in json.dumps(run["ansible.builtin.command"])
+    assert "--drill" in json.dumps(run["ansible.builtin.command"])
+    assert p["vars"]["chaos_drill"] is False
+
+
+def test_the_gate_playbook_marks_the_result_then_fails():
+    names = [t["name"] for t in play("chaos-gate.yml")["tasks"]]
+    assert names.index("Mark the result in Kibana") < names.index("Stop if it failed (Jenkins then rolls back)")
+
+
+def test_the_rollback_uses_rollout_undo_on_what_runs_the_failed_version():
+    p = play("rollback.yml")
+    text = read("ansible", "rollback.yml")
+    undo = next(t for t in p["tasks"] if t["name"].startswith("Undo the rollout"))
+    assert undo["ansible.builtin.command"]["argv"][3:5] == ["rollout", "undo"]
+    assert undo["loop"] == "{{ rollback_workloads }}"
+    assert "== rollback_bad_tag" in text
+    assert "kind: \"{{ item }}\"" in text and "[Deployment, StatefulSet]" in text
+
+
+def test_the_rollback_waits_checks_and_marks():
+    names = [t["name"] for t in play("rollback.yml")["tasks"]]
+    order = ["Check there is a version to go back to", "Wait until each one has rolled back",
+             "Check that the old version answers, with all its workers", "Record what runs now",
+             "Mark the rollback in Kibana"]
+    assert [n for n in names if n in order] == order
+    verify = tasks_by_name(play("rollback.yml"))["Check that the old version answers, with all its workers"]
+    assert verify["ansible.builtin.include_role"] == {"name": "object_store", "tasks_from": "verify.yml"}
+
+
+def test_deploy_and_rollback_check_the_same_way():
+    main = yaml.safe_load(read("ansible", "roles", "object_store", "tasks", "main.yml"))
+    assert any(t.get("ansible.builtin.include_tasks") == "verify.yml" for t in main)
+    verify = [t["name"] for t in yaml.safe_load(read("ansible", "roles", "object_store", "tasks", "verify.yml"))]
+    assert "Check that all the workers are alive and run the new version" in verify
+
+
+def test_every_deploy_is_marked():
+    post = play("deploy.yml")["post_tasks"]
+    assert post[0]["ansible.builtin.include_role"]["name"] == "deploy_marker"
+
+
+# --- the markers ---------------------------------------------------------------
+
+MARKER = yaml.safe_load(read("ansible", "roles", "deploy_marker", "tasks", "main.yml"))
+MARKER_DEFAULTS = yaml.safe_load(read("ansible", "roles", "deploy_marker", "defaults", "main.yml"))
+
+
+def test_markers_are_written_by_logstashs_own_user():
+    assert MARKER_DEFAULTS["deploy_marker_user"] == "logstash_writer"
+    assert MARKER_DEFAULTS["deploy_marker_password"] == "{{ elk_logstash_writer_password }}"
+    assert MARKER_DEFAULTS["deploy_marker_index_prefix"] == "objstore-logs-"
+
+
+def test_a_marker_never_fails_a_deploy():
+    post = next(t for t in MARKER if "ansible.builtin.uri" in t)
+    assert post["failed_when"] is False
+    assert "password" not in json.dumps(post["ansible.builtin.uri"].get("body", {}))
+
+
+def test_markers_look_like_the_services_log_lines():
+    body = next(t for t in MARKER if "ansible.builtin.uri" in t)["ansible.builtin.uri"]["body"]
+    assert {"@timestamp", "message", "app"} <= set(body)
+    assert body["app"]["service"] == "pipeline"
+    template = json.loads(read("elk", "elasticsearch", "index-template.json"))
+    mapped = template["template"]["mappings"]["properties"]["app"]["properties"]
+    assert set(body["app"]) <= set(mapped), set(body["app"]) - set(mapped)
+
+
+def test_the_time_charts_show_the_markers():
+    objects = [json.loads(line) for line in read("elk", "kibana", "dashboards.ndjson").splitlines()]
+    charts = {o["id"]: o for o in objects if o["type"] == "lens"
+              and o["attributes"]["visualizationType"] == "lnsXY"}
+    marked = {i for i, o in charts.items()
+              if any(layer["layerType"] == "annotations" for layer in o["attributes"]["state"]["visualization"]["layers"])}
+    assert {"objstore-latency-p95", "objstore-versions", "objstore-worker-events"} <= marked
+    for i in marked:
+        names = [r["name"] for r in charts[i]["references"]]
+        assert "xy-visualization-layer-markers" in names
+        queries = json.dumps(charts[i]["attributes"]["state"]["visualization"]["layers"])
+        for event in ("deploy.done", "chaos.passed", "chaos.failed", "deploy.rolled_back"):
+            assert event in queries
+
+
+# --- Jenkins ---------------------------------------------------------------------
+
+JENKINSFILE = read("Jenkinsfile")
+
+
+def stage_body(name):
+    start = JENKINSFILE.index(f"stage('{name}')")
+    following = JENKINSFILE.find("\n        stage('", start + 1)
+    return JENKINSFILE[start:following if following > 0 else len(JENKINSFILE)]
+
+
+def test_the_chaos_gate_runs_after_the_deploy():
+    assert JENKINSFILE.index("stage('Deploy')") < JENKINSFILE.index("stage('Chaos gate')")
+
+
+def test_a_failed_gate_rolls_back():
+    body = stage_body("Chaos gate")
+    assert "ansible-playbook chaos-gate.yml" in body
+    failure = body[body.index("failure {"):]
+    assert "ansible-playbook rollback.yml" in failure
+
+
+def test_the_drill_is_off_unless_asked_for():
+    assert re.search(r"booleanParam\(name: 'ROLLBACK_DRILL', defaultValue: false", JENKINSFILE)
+    assert 'chaos_drill="$CHAOS_DRILL"' in stage_body("Chaos gate")
+
+
+def test_a_failed_deploy_is_marked_as_a_rollback():
+    assert '-e rolled_back_from="$IMAGE_TAG"' in stage_body("Deploy")

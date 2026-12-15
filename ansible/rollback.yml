@@ -1,0 +1,118 @@
+# Rolls back the version deploy.yml last deployed, with `kubectl rollout undo`:
+# every Deployment and StatefulSet of the store that runs it goes back to its
+# previous revision (the version that ran before). Jenkins runs it when the
+# chaos gate fails.
+#
+#     cd ansible
+#     ansible-playbook rollback.yml --vault-password-file <file>
+#
+# Which versions: .deploy/deployed.json (written by deploy.yml). Afterwards it
+# checks, as after a deploy, that the old version answers through the Ingress
+# with all its workers, records the rollback there, and marks it in Kibana.
+- name: Roll back the last deploy
+  hosts: local
+  gather_facts: false
+  vars:
+    rollback_repo_root: "{{ playbook_dir | dirname }}"
+    rollback_state_file: "{{ rollback_repo_root }}/.deploy/deployed.json"
+    rollback_deployed: "{{ lookup('ansible.builtin.file', rollback_state_file) | from_json }}"
+    rollback_bad_tag: "{{ rollback_deployed.image_tag }}"
+    rollback_good_tag: "{{ rollback_deployed.previous_image_tag }}"
+    rollback_namespace: object-store
+    rollback_reason: the chaos gate failed
+    rollback_timeout: 600
+  environment:
+    PATH: "{{ lookup('ansible.builtin.env', 'PATH') }}:/usr/local/bin:/snap/bin"
+  tasks:
+    - name: Check there is a version to go back to
+      ansible.builtin.assert:
+        that:
+          - rollback_good_tag | length > 0
+          - rollback_good_tag != rollback_bad_tag
+        fail_msg: "Nothing to roll back to: {{ rollback_bad_tag }} was deployed on an empty cluster (or over itself)"
+        quiet: true
+
+    - name: Find the store's workloads
+      kubernetes.core.k8s_info:
+        kind: "{{ item }}"
+        namespace: "{{ rollback_namespace }}"
+        label_selectors:
+          - app.kubernetes.io/part-of=object-store
+      loop: [Deployment, StatefulSet]
+      register: rollback_found
+
+    - name: Pick those that run {{ rollback_bad_tag }}
+      ansible.builtin.set_fact:
+        rollback_workloads: "{{ rollback_workloads | default([]) + [item.0.item | lower ~ '/' ~ item.1.metadata.name] }}"
+      loop: "{{ rollback_found.results | subelements('resources') }}"
+      loop_control:
+        label: "{{ item.0.item | lower }}/{{ item.1.metadata.name }}"
+      when: (item.1.spec.template.spec.containers[0].image.split(':') | last) == rollback_bad_tag
+
+    - name: Check that something runs it
+      ansible.builtin.assert:
+        that: rollback_workloads | default([]) | length > 0
+        fail_msg: "Nothing runs {{ rollback_bad_tag }}: nothing to roll back"
+        quiet: true
+
+    - name: Undo the rollout, back to {{ rollback_good_tag }}
+      ansible.builtin.command:
+        argv: [kubectl, -n, "{{ rollback_namespace }}", rollout, undo, "{{ item }}"]
+      loop: "{{ rollback_workloads }}"
+      changed_when: true
+
+    - name: Wait until each one has rolled back
+      ansible.builtin.command:
+        argv: [kubectl, -n, "{{ rollback_namespace }}", rollout, status, "{{ item }}", "--timeout={{ rollback_timeout }}s"]
+      loop: "{{ rollback_workloads }}"
+      changed_when: false
+
+    - name: Read their images again
+      kubernetes.core.k8s_info:
+        kind: "{{ item.split('/') | first }}"
+        name: "{{ item.split('/') | last }}"
+        namespace: "{{ rollback_namespace }}"
+      loop: "{{ rollback_workloads }}"
+      register: rollback_after
+
+    - name: Check that each one is back at {{ rollback_good_tag }}
+      ansible.builtin.assert:
+        that: rollback_still_wrong | length == 0
+        fail_msg: "Not back at {{ rollback_good_tag }}: {{ rollback_still_wrong }}"
+        success_msg: "{{ rollback_workloads | join(', ') }} back at {{ rollback_good_tag }}"
+      vars:
+        rollback_still_wrong: >-
+          {{ rollback_after.results | map(attribute='resources') | map('first')
+             | map(attribute='spec.template.spec.containers') | map('first') | map(attribute='image')
+             | reject('match', '.*:' ~ rollback_good_tag ~ '$') | list }}
+
+    - name: Check that the old version answers, with all its workers
+      ansible.builtin.include_role:
+        name: object_store
+        tasks_from: verify.yml
+      vars:
+        object_store_image_tag: "{{ rollback_good_tag }}"
+
+    - name: Record what runs now
+      ansible.builtin.copy:
+        dest: "{{ rollback_state_file }}"
+        content: >
+          {{ {'image_tag': rollback_good_tag,
+              'previous_image_tag': rollback_bad_tag,
+              'rolled_back_from': rollback_bad_tag,
+              'url': rollback_deployed.url} | to_nice_json }}
+        mode: "0644"
+
+    - name: Mark the rollback in Kibana
+      ansible.builtin.include_role:
+        name: deploy_marker
+      vars:
+        deploy_marker_event: deploy.rolled_back
+        deploy_marker_version: "{{ rollback_good_tag }}"
+        deploy_marker_from: "{{ rollback_bad_tag }}"
+        deploy_marker_message: "Rolled back {{ rollback_bad_tag }} -> {{ rollback_good_tag }}: {{ rollback_reason }}"
+        deploy_marker_reason: "{{ rollback_reason }}"
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: "{{ rollback_good_tag }} runs again (rolled back from {{ rollback_bad_tag }}: {{ rollback_reason }})"

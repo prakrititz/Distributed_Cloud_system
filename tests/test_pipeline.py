@@ -33,6 +33,7 @@ STAGES = [
     "Image scan (Trivy)",
     "Push",
     "Deploy",
+    "Chaos gate",
 ]
 
 
@@ -118,9 +119,10 @@ def test_docker_hub_login_is_kept_out_of_the_log_and_jenkins_home():
 
 
 def test_the_vault_password_is_a_file_credential():
-    deploy = stage("Deploy")
-    assert deploy.count("file(credentialsId: 'ansible-vault-pass', variable: 'VAULT_PASS')") == 2
-    assert '--vault-password-file "$VAULT_PASS"' in deploy
+    for name in ("Deploy", "Chaos gate"):     # each runs a playbook, and one more to roll back
+        body = stage(name)
+        assert body.count("file(credentialsId: 'ansible-vault-pass', variable: 'VAULT_PASS')") == 2, name
+        assert '--vault-password-file "$VAULT_PASS"' in body, name
 
 
 # --- the gates --------------------------------------------------------------

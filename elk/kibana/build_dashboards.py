@@ -93,6 +93,35 @@ def xy(object_id, title, columns, x, ys, split=None, series="bar_stacked", query
     return lens(object_id, title, columns, visualization, "lnsXY", query, description)
 
 
+# Deploys, chaos gates and rollbacks (written by the Ansible role deploy_marker
+# as app.service "pipeline") drawn as vertical lines on the time charts
+MARKERS = "markers"
+MARKER_KINDS = [
+    ("deploys", "Deploy", 'app.event : "deploy.done"', "#6092C0", "triangle"),
+    ("gates-passed", "Chaos gate passed", 'app.event : "chaos.passed"', "#54B399", "starFilled"),
+    ("gates-failed", "Chaos gate failed / rolled back", 'app.event : ("chaos.failed" or "deploy.rolled_back")',
+     "#E7664C", "alert"),
+]
+PIPELINE = 'app.service : "pipeline"'
+
+
+def with_markers(obj):
+    """Add the deploy markers to a Lens chart whose x axis is time."""
+    obj["attributes"]["state"]["visualization"]["layers"].append({
+        "layerId": MARKERS, "layerType": "annotations", "persistanceType": "byValue",
+        "ignoreGlobalFilters": True,
+        "annotations": [{
+            "type": "query", "id": key, "label": label, "key": {"type": "point_in_time"},
+            "timeField": "@timestamp", "filter": {"type": "kibana_query", "query": query, "language": "kuery"},
+            "extraFields": ["app.version", "app.from_version", "app.reason", "app.build"],
+            "textVisibility": True, "textField": "app.version", "color": color, "icon": icon,
+            "lineStyle": "dashed" if key != "deploys" else "solid", "lineWidth": 2, "isHidden": False,
+        } for key, label, query, color, icon in MARKER_KINDS]})
+    obj["references"].append({"type": "index-pattern", "id": DATA_VIEW,
+                              "name": f"xy-visualization-layer-{MARKERS}"})
+    return obj
+
+
 def tile(object_id, title, label, query, description=""):
     columns = {"m": count(label)}
     visualization = {"layerId": LAYER, "layerType": "data", "metricAccessor": "m"}
@@ -172,34 +201,44 @@ by_route = xy("objstore-requests-by-route", "Requests by route and status",
                "n": count("Requests")},
               x="route", ys=["n"], split="status", query=CONTROLLER_REQUESTS)
 
-latency = xy("objstore-latency-p95", "Latency, 95th percentile (ms)",
+latency = with_markers(xy("objstore-latency-p95", "Latency, 95th percentile (ms)",
              {"t": over_time(), "service": top("app.service", "Service", "p95", size=5, other=False),
               "p95": metric("percentile", "app.duration_ms", "p95 latency", MILLISECONDS, percentile=95)},
              x="t", ys=["p95"], split="service", series="line", query='app.event : "http.request"',
              description="web: the whole request as the browser sees it; controller: the API; "
-                         "worker: storing or sending one chunk")
+                         "worker: storing or sending one chunk"))
 
-traffic = xy("objstore-bytes", "Bytes uploaded and downloaded",
+traffic = with_markers(xy("objstore-bytes", "Bytes uploaded and downloaded",
              {"t": over_time(), "in": metric("sum", "app.bytes_in", "Uploaded", BYTES),
               "out": metric("sum", "app.bytes_out", "Downloaded", BYTES)},
-             x="t", ys=["in", "out"], series="area", query=CONTROLLER_REQUESTS)
+             x="t", ys=["in", "out"], series="area", query=CONTROLLER_REQUESTS))
 
-versions = xy("objstore-versions", "Versions running (log lines per version)",
+versions = with_markers(xy("objstore-versions", "Versions running (log lines per version)",
               {"t": over_time(), "v": top("app.version", "Version", "n", size=5, other=False),
                "n": count("Log lines")},
               x="t", ys=["n"], split="v", query="app.version : *",
-              description="During a rollout the new version takes over from the old one")
+              description="During a rollout the new version takes over from the old one"))
 
-worker_events = xy("objstore-worker-events", "Workers going down and coming back",
+worker_events = with_markers(xy("objstore-worker-events", "Workers going down and coming back",
                    {"t": over_time(), "e": top("app.event", "Event", "n", size=2, other=False),
                     "n": count("Events")},
-                   x="t", ys=["n"], split="e", query='app.event : ("worker.down" or "worker.up")')
+                   x="t", ys=["n"], split="e", query='app.event : ("worker.down" or "worker.up")'))
 
-repairs = xy("objstore-repairs", "Repairs",
+repairs = with_markers(xy("objstore-repairs", "Repairs",
              {"t": over_time(), "e": top("app.event", "Event", "n", size=5, other=False), "n": count("Events")},
              x="t", ys=["n"], split="e",
              query='app.event : ("repair.chunk_repaired" or "repair.chunk_unrecoverable" or "repair.done" '
-                   'or "auto_repair.ran")')
+                   'or "auto_repair.ran")'))
+
+deploys_tile = tile("objstore-deploys", "Deploys", "versions deployed", 'app.event : "deploy.done"')
+gates_passed_tile = tile("objstore-gates-passed", "Chaos gates passed", "worker killed, no byte lost",
+                         'app.event : "chaos.passed"')
+gates_failed_tile = tile("objstore-gates-failed", "Chaos gates failed", "the deploy was rejected",
+                         'app.event : "chaos.failed"')
+rollbacks_tile = tile("objstore-rollbacks", "Rollbacks", "previous version restored",
+                      'app.event : "deploy.rolled_back"')
+pipeline_search = saved_search("objstore-pipeline", "Deploys, chaos gates and rollbacks", PIPELINE,
+                               ["app.event", "app.version", "app.from_version", "app.build", "message"])
 
 warnings_search = saved_search("objstore-warnings", "Warnings and errors",
                                'app.level : ("warning" or "error" or "critical")',
@@ -258,11 +297,14 @@ security_search = saved_search("objstore-security-log", "Security events", SECUR
 
 operations = dashboard(
     "objstore-operations", "Object store: operations",
-    "Traffic, latency, versions, workers and repairs of the object store (logs from minikube)",
+    "Traffic, latency, versions, workers and repairs of the object store (logs from minikube); "
+    "the lines on the charts are deploys, chaos gates and rollbacks",
     [[(requests_tile, 12, 7), (errors_tile, 12, 7), (workers_down_tile, 12, 7), (repaired_tile, 12, 7)],
      [(by_route, 24, 14), (latency, 24, 14)],
      [(traffic, 24, 14), (versions, 24, 14)],
      [(worker_events, 24, 12), (repairs, 24, 12)],
+     [(deploys_tile, 12, 7), (gates_passed_tile, 12, 7), (gates_failed_tile, 12, 7), (rollbacks_tile, 12, 7)],
+     [(pipeline_search, 48, 10)],
      [(warnings_search, 48, 14)]])
 
 security = dashboard(
@@ -278,7 +320,8 @@ security = dashboard(
 
 OBJECTS = [data_view,
            requests_tile, errors_tile, workers_down_tile, repaired_tile, by_route, latency, traffic,
-           versions, worker_events, repairs, warnings_search,
+           versions, worker_events, repairs, deploys_tile, gates_passed_tile, gates_failed_tile, rollbacks_tile,
+           pipeline_search, warnings_search,
            failed_tile, limited_tile, forbidden_tile, corrupt_tile, security_events, refused_by_client,
            refused, corrupt_where, scanned_tile, infected_tile, sensitive_tile, blocked_tile, verdicts, flagged,
            security_search,

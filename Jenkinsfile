@@ -3,9 +3,16 @@
 //
 //   Checkout -> Secret scan -> Static checks (bandit, hadolint, ansible-lint,
 //   pip-audit) -> Unit tests -> Cluster tests -> Build images -> Image scan
-//   (Trivy) -> Push -> Deploy (Ansible; rolled back if it fails)
+//   (Trivy) -> Push -> Deploy (Ansible; rolled back if it fails) -> Chaos gate
+//   (kill a worker under the new version; rolled back if data is lost)
 //
 // Any gate that fails stops the build before anything is pushed or deployed.
+// After the deploy, the chaos gate decides whether the new version stays:
+// if it fails, every workload goes back with `kubectl rollout undo`. Deploys,
+// gate results and rollbacks are marked on the Kibana dashboards.
+//
+// "Build with Parameters" > ROLLBACK_DRILL makes the gate fail on purpose
+// (it kills both copies of a chunk), to show the rollback.
 // Every tool runs in a container pinned to a version, so the build needs only
 // Docker and Ansible on this machine. Reports are archived with each build.
 //
@@ -18,6 +25,11 @@ pipeline {
 
     triggers {
         githubPush()
+    }
+
+    parameters {
+        booleanParam(name: 'ROLLBACK_DRILL', defaultValue: false,
+                     description: 'Make the chaos gate fail on purpose (both copies of a chunk are killed), to show the automatic rollback')
     }
 
     options {
@@ -227,10 +239,42 @@ pipeline {
                             if [ -n "$previous" ] && [ "$previous" != "$IMAGE_TAG" ]; then
                                 echo "Deploy of $IMAGE_TAG failed: rolling back to $previous"
                                 cd ansible
-                                ansible-playbook deploy.yml -e image_tag="$previous" --vault-password-file "$VAULT_PASS"
+                                ansible-playbook deploy.yml -e image_tag="$previous" -e rolled_back_from="$IMAGE_TAG" \
+                                    --vault-password-file "$VAULT_PASS"
                             else
                                 echo "Deploy of $IMAGE_TAG failed; nothing was replaced, nothing to roll back"
                             fi
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Chaos gate') {
+            environment {
+                CHAOS_DRILL = "${params.ROLLBACK_DRILL == true}"
+            }
+            steps {
+                withCredentials([file(credentialsId: 'ansible-vault-pass', variable: 'VAULT_PASS')]) {
+                    // upload a file, kill the worker that holds most of it,
+                    // check every byte while it is gone and that both copies
+                    // come back (scripts/chaos_gate.py); report: reports/chaos.json
+                    sh '''
+                        cd ansible
+                        ansible-playbook chaos-gate.yml -e chaos_drill="$CHAOS_DRILL" --vault-password-file "$VAULT_PASS"
+                    '''
+                }
+            }
+            post {
+                failure {
+                    withCredentials([file(credentialsId: 'ansible-vault-pass', variable: 'VAULT_PASS')]) {
+                        // the version before this one comes back, revision by
+                        // revision; the build stays failed
+                        sh '''
+                            echo "The chaos gate failed for $IMAGE_TAG: rolling back"
+                            cd ansible
+                            ansible-playbook rollback.yml -e rollback_reason="the chaos gate failed in build $BUILD_NUMBER" \
+                                --vault-password-file "$VAULT_PASS"
                         '''
                     }
                 }
@@ -254,7 +298,7 @@ pipeline {
             '''
         }
         success {
-            echo "${env.IMAGE_TAG} is live. Refresh the web page to see it."
+            echo "${env.IMAGE_TAG} is live and passed the chaos gate. Refresh the web page to see it."
         }
     }
 }

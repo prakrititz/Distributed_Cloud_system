@@ -1,0 +1,42 @@
+- name: Check what to record
+  ansible.builtin.assert:
+    that:
+      - deploy_marker_event in ['deploy.done', 'deploy.rolled_back', 'chaos.passed', 'chaos.failed']
+      - deploy_marker_version | default('') | length > 0
+      - deploy_marker_message | default('') | length > 0
+    fail_msg: "deploy_marker needs deploy_marker_event (a known one), deploy_marker_version and deploy_marker_message"
+    quiet: true
+
+# A marker that cannot be written (ELK stopped) only warns: the deploy itself
+# must not fail because of it.
+- name: Record it in Elasticsearch ({{ deploy_marker_event }})
+  ansible.builtin.uri:
+    url: "{{ deploy_marker_elasticsearch_url }}/{{ deploy_marker_index_prefix }}{{ now(utc=true, fmt='%Y.%m.%d') }}/_doc"
+    method: POST
+    url_username: "{{ deploy_marker_user }}"
+    url_password: "{{ deploy_marker_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      "@timestamp": "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%S.%fZ') }}"
+      message: "{{ deploy_marker_message }}"
+      app:
+        event: "{{ deploy_marker_event }}"
+        service: pipeline
+        level: "{{ deploy_marker_level }}"
+        version: "{{ deploy_marker_version }}"
+        from_version: "{{ deploy_marker_from }}"
+        reason: "{{ deploy_marker_reason }}"
+        build: "{{ deploy_marker_build }}"
+        build_url: "{{ deploy_marker_build_url }}"
+    status_code: [200, 201]
+    timeout: 10
+  register: deploy_marker_result
+  failed_when: false
+
+- name: Say whether Kibana has it
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Marked in Kibana: ' ~ deploy_marker_event ~ ' ' ~ deploy_marker_version
+         if deploy_marker_result.status | default(0) in [200, 201] else
+         'WARNING: the marker could not be written to Elasticsearch (' ~ (deploy_marker_result.msg | default('no answer')) ~ ')' }}

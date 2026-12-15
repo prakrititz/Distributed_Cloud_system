@@ -202,7 +202,7 @@ def test_every_panel_reads_the_objstore_data_view():
     assert [v["attributes"]["title"] for v in views] == ["objstore-*"]
     for o in OBJECTS:
         if o["type"] in ("lens", "search"):
-            assert [r["id"] for r in o["references"]] == ["objstore"], o["id"]
+            assert {r["id"] for r in o["references"]} == {"objstore"}, o["id"]
 
 
 def test_every_dashboard_panel_exists():
@@ -266,3 +266,9 @@ def test_the_passwords_are_only_in_hashicorp_vault():
     for name in ("elk_elastic_password", "elk_kibana_system_password", "elk_logstash_writer_password",
                  "elk_kibana_encryption_key"):
         assert values[name] == "{{ elk_secrets." + name[len("elk_"):] + " }}", name
+
+
+def test_the_dashboards_are_sent_to_kibana_as_they_are():
+    # Kibana failed to read a base64-encoded upload of some sizes
+    task = next(t for t in ROLE if t["name"].startswith("Import the data view and the dashboards"))
+    assert task["ansible.builtin.uri"]["body"]["file"]["multipart_encoding"] == "7or8bit"

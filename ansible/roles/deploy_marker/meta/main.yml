@@ -1,0 +1,12 @@
+galaxy_info:
+  role_name: deploy_marker
+  author: Ansh Gupta
+  description: >-
+    Records a deploy, a chaos gate result or a rollback in Elasticsearch, so
+    Kibana marks it on the dashboards' timelines
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions: [all]
+dependencies: []

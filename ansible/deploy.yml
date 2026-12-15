@@ -7,6 +7,9 @@
 # It applies the manifests with every image set to image_tag, waits for the
 # rollout, checks that the new version answers through the Ingress, and writes
 # the previous and new tags to .deploy/deployed.json (used to roll back).
+# Each deploy is marked in Kibana (deploy.done; deploy.rolled_back when Jenkins
+# deploys the previous version again after a failed deploy, with
+# -e rolled_back_from=<the failed tag>).
 - name: Deploy the object store
   hosts: local
   gather_facts: false
@@ -18,3 +21,16 @@
         quiet: true
   roles:
     - role: object_store
+  post_tasks:
+    - name: Mark the deploy in Kibana
+      ansible.builtin.include_role:
+        name: deploy_marker
+      vars:
+        deploy_marker_event: "{{ 'deploy.rolled_back' if rolled_back_from | default('') else 'deploy.done' }}"
+        deploy_marker_version: "{{ image_tag }}"
+        deploy_marker_from: "{{ rolled_back_from | default(object_store_previous_tag) }}"
+        deploy_marker_message: >-
+          {{ ('Rolled back ' ~ rolled_back_from ~ ' -> ' ~ image_tag ~ ': its deploy failed')
+             if rolled_back_from | default('') else
+             ('Deployed ' ~ image_tag ~ ' (before: ' ~ (object_store_previous_tag or 'nothing') ~ ')') }}
+        deploy_marker_reason: "{{ 'its deploy failed' if rolled_back_from | default('') else '' }}"
