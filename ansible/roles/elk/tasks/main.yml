@@ -143,6 +143,9 @@
       file:
         filename: "{{ elk_dir }}/kibana/dashboards.ndjson"
         mime_type: application/ndjson
+        # as it is: Kibana does not reliably decode a base64 part (Ansible's
+        # default), and failed on some file sizes
+        multipart_encoding: 7or8bit
   register: elk_import
   failed_when: elk_import.status != 200 or not elk_import.json.success
   changed_when: false
