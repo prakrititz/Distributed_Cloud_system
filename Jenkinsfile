@@ -124,7 +124,10 @@ pipeline {
                                     pip install --quiet --user --disable-pip-version-check --no-warn-script-location "ansible-lint==$0" &&
                                     export PATH="$HOME/.local/bin:$PATH" &&
                                     cp -r /src/ansible /tmp/ansible && cd /tmp/ansible &&
-                                    ansible-galaxy collection install --upgrade -r requirements.yml >/dev/null &&
+                                    # no response cache: Galaxy once answered in a way that
+                                    # broke it mid-run; and one retry for a passing outage
+                                    { ansible-galaxy collection install --no-cache --upgrade -r requirements.yml >/dev/null ||
+                                      { sleep 10; ansible-galaxy collection install --no-cache --upgrade -r requirements.yml >/dev/null; }; } &&
                                     ansible-lint --nocolor' "$ANSIBLE_LINT_VERSION"
                         '''
                     }
