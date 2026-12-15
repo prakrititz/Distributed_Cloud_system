@@ -41,6 +41,9 @@
       ansible.builtin.copy:
         dest: "{{ hashicorp_vault_init_file }}"
         mode: "0600"
+        # copy decrypts vaulted content by default, and would write the
+        # token in the clear
+        decrypt: false
         content: >-
           {{ {'hashicorp_vault_unseal_key': hashicorp_vault_init.json['keys_base64'][0],
               'hashicorp_vault_root_token': hashicorp_vault_init.json['root_token']}

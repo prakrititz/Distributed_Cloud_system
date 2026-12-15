@@ -134,6 +134,9 @@ def test_the_unseal_key_and_root_token_are_kept_encrypted_and_private():
     keep = task("Keep the unseal key and the root token, encrypted with Ansible Vault")
     assert keep["ansible.builtin.copy"]["mode"] == "0600"
     assert "ansible.builtin.vault(" in keep["ansible.builtin.copy"]["content"]
+    # copy decrypts vaulted content unless told not to: the file was written
+    # in the clear before this
+    assert keep["ansible.builtin.copy"]["decrypt"] is False
 
 
 def test_nothing_secret_is_ever_printed():
