@@ -138,13 +138,13 @@ def test_bandit_fails_on_medium_and_high():
 def test_hadolint_fails_on_warnings_for_every_dockerfile():
     lint = stage("Dockerfiles (hadolint)")
     assert "--failure-threshold warning" in lint
-    for image in ("controller", "worker", "client", "web"):
+    for image in ("controller", "worker", "client", "web", "scanner"):
         assert f"Dockerfile.{image}" in lint
 
 
 def test_pip_audit_covers_every_requirements_file():
     audit = stage("Dependencies (pip-audit)")
-    assert "-r requirements.txt -r dashboard/requirements.txt" in audit
+    assert audit.count("-r requirements.txt -r dashboard/requirements.txt -r scanner/requirements.txt") == 2
 
 
 def test_the_tests_run_in_two_groups_with_junit_reports():
@@ -157,7 +157,7 @@ def test_trivy_fails_on_fixable_critical_vulnerabilities_in_every_image():
     scan = stage("Image scan (Trivy)")
     assert "--severity CRITICAL --exit-code 1" in scan
     assert "--ignore-unfixed" in scan
-    assert "for image in controller worker client web" in scan
+    assert "for image in controller worker client web scanner" in scan
 
 
 def test_build_uses_fresh_bases_and_push_sends_what_was_scanned():

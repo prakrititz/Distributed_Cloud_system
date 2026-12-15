@@ -78,6 +78,8 @@ services:
       QUOTA_PER_CLIENT: *quota_per_client
       ALLOW_REGISTRATION: *allow_registration
       LOG_FORMAT: *log_format
+      # every upload is scanned in the background (scanner/)
+      SCANNER_URL: http://scanner:5000
     ports:
       - target: 5000
         published: *api_port
@@ -101,6 +103,17 @@ services:
     networks: [store]
 
   # The web page: nginx serves it and passes /api through to the controller.
+  # Reads every upload for the controller: clean, infected or sensitive.
+  # Only the controller talks to it: it has no port on this machine.
+  scanner:
+    build:
+      context: .
+      dockerfile: Dockerfile.scanner
+    image: object-store-scanner
+    read_only: true
+    tmpfs: [/tmp]
+    networks: [store]
+
   web:
     build:
       context: .

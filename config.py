@@ -133,6 +133,20 @@ AUTO_REPAIR_GRACE = _int_setting("AUTO_REPAIR_GRACE", 30, minimum=0)
 # never remove a chunk of an upload that is still running.
 ORPHAN_MIN_AGE = _int_setting("ORPHAN_MIN_AGE", 60, minimum=0)
 
+# Upload scanning (scanner/): every upload is sent to the scanner in the
+# background, and the verdict is kept with the object. An "infected" object
+# cannot be downloaded; a "sensitive" one (leaked secrets in it) only by its
+# owner. Empty SCANNER_URL: no scanning.
+#   SCANNER_URL          where the scanner listens, e.g. http://scanner:5000
+#   SCAN_THREADS         objects scanned at once
+#   SCAN_RETRY_SECONDS   how often objects not scanned yet are tried again
+#                        (the scanner was down, or a chunk could not be read)
+#   SCAN_TIMEOUT         seconds to wait for one verdict
+SCANNER_URL = os.environ.get("SCANNER_URL", "").strip().rstrip("/")
+SCAN_THREADS = _int_setting("SCAN_THREADS", 2)
+SCAN_RETRY_SECONDS = _int_setting("SCAN_RETRY_SECONDS", 30)
+SCAN_TIMEOUT = _int_setting("SCAN_TIMEOUT", 300)
+
 # Heartbeats: every worker tells the controller "I'm alive, this much space is
 # free" every HEARTBEAT_INTERVAL seconds. The controller keeps the latest
 # report per worker and treats one that has not reported for HEARTBEAT_TIMEOUT

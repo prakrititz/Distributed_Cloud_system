@@ -94,7 +94,7 @@ pipeline {
                         // warnings and errors fail the build
                         sh '''
                             rc=0
-                            for f in Dockerfile.controller Dockerfile.worker Dockerfile.client Dockerfile.web; do
+                            for f in Dockerfile.controller Dockerfile.worker Dockerfile.client Dockerfile.web Dockerfile.scanner; do
                                 echo "== $f" | tee -a reports/hadolint.txt
                                 docker run --rm -i "$HADOLINT_IMAGE" hadolint --no-color --failure-threshold warning - < "$f" \
                                     | tee -a reports/hadolint.txt || rc=1
@@ -124,11 +124,11 @@ pipeline {
                                 -v "$WORKSPACE":/src -w /src "$PY_IMAGE" sh -c '
                                     pip install --quiet --user --disable-pip-version-check --no-warn-script-location "pip-audit==$0" &&
                                     python -m pip_audit --progress-spinner off --desc on \
-                                        -r requirements.txt -r dashboard/requirements.txt \
+                                        -r requirements.txt -r dashboard/requirements.txt -r scanner/requirements.txt \
                                         -f json -o reports/pip-audit.json
                                     rc=$?
                                     python -m pip_audit --progress-spinner off \
-                                        -r requirements.txt -r dashboard/requirements.txt || true
+                                        -r requirements.txt -r dashboard/requirements.txt -r scanner/requirements.txt || true
                                     exit $rc' "$PIP_AUDIT_VERSION"
                         '''
                     }
@@ -172,7 +172,7 @@ pipeline {
                             --scanners vuln --ignore-unfixed --no-progress "$@" "$ref"
                     }
                     rc=0
-                    for image in controller worker client web; do
+                    for image in controller worker client web scanner; do
                         ref="$REGISTRY/object-store-$image:$IMAGE_TAG"
                         trivy --severity HIGH,CRITICAL --format table --output "/reports/trivy-$image.txt"
                         echo "== $ref"

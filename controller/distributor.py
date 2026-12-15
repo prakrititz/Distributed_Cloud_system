@@ -101,6 +101,10 @@ class ObjectMetadata:
     source_path: str = ""                       # where the client read the file
     client_id: str = ""                         # which client sent it (its owner); (client_id, source_path) is unique
     readers: list = field(default_factory=list)  # other clients allowed to read it
+    # what the upload scanner found: {} until it has looked; then "status"
+    # (clean / infected / sensitive / unscannable), the findings, when, and
+    # which rules. Set only by the controller, never by a client.
+    scan: dict = field(default_factory=dict)
 
     @property
     def stored_bytes(self) -> int:
@@ -940,6 +944,23 @@ class Distributor:
             meta.modified_at = _now()
             self._save(objects=[object_id])
             return meta
+
+    def set_scan(self, object_id: str, scan: dict) -> ObjectMetadata:
+        """Record what the upload scanner found. Does not change modified_at:
+        the object itself did not change. Raises KeyError if there is no such
+        object (it was deleted while it was being scanned)."""
+        with self._lock:
+            meta = self.get_object(object_id)
+            meta.scan = dict(scan)
+            self._save(objects=[object_id])
+            return meta
+
+    def objects_to_scan(self) -> list:
+        """The ids of the objects the scanner has not given a verdict on yet,
+        oldest first."""
+        with self._lock:
+            waiting = [m for m in self.metadata.values() if not m.scan.get("status")]
+        return [m.object_id for m in sorted(waiting, key=lambda m: m.created_at)]
 
     def update_custom_metadata(self, object_id: str, updates: dict) -> ObjectMetadata:
         """Add or change custom key-value metadata, without touching the stored

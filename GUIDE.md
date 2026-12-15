@@ -737,6 +737,66 @@ Jenkins and Vault).
   demo, keep the machine otherwise idle (close browsers and editors you do
   not need). A failed download now prints the controller's reason.
 
+## 7h. Upload scanning
+
+Every upload is scanned for malware and leaked secrets by the scanner
+(`scanner/`), a separate service. The controller sends it each file in the
+background and keeps the verdict with the object.
+
+| Verdict | Means | Downloads |
+|---|---|---|
+| `pending` | not scanned yet (just uploaded, or the scanner is down) | allowed |
+| `clean` | nothing found | allowed |
+| `infected` | a YARA rule matched (`scanner/rules/`): the EICAR test file, PHP and JSP web shells, PowerShell download-and-run | refused to everyone (403), even the owner; the owner may delete it |
+| `sensitive` | a leaked secret: a private key, an AWS access key or secret key, a GitHub token, or a card number (a real brand that passes the Luhn check) | the owner and admins only; clients it was shared with get 403 |
+| `unscannable` | larger than the scanner takes (256 MB on Kubernetes) | allowed |
+
+```bash
+# the EICAR test file: harmless, but every scanner reports it
+printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR' '-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > eicar.com
+python client.py upload eicar.com              # 201, scan "pending"
+python client.py info <object_id>              # a moment later: scan "infected", rule EICAR_Test_File
+python client.py download <object_id>          # 403: quarantined
+```
+
+On the web page the files list has a Scan column. Its Download button is
+disabled when the download would be refused, and a file's details list what
+the scanner found.
+
+**How it works.**
+- The upload answers at once. The verdict follows within a second or so.
+- Scanning threads in the controller read the object back the way a
+  download does (checksums checked) and stream it to the scanner, which
+  reads it in 1 MB blocks. A pattern that crosses two blocks is still found.
+- When the scanner cannot be reached, uploads and downloads go on as
+  before. Every 30 s, and once at start, every object without a verdict is
+  queued again. Objects stored before scanning existed are scanned too.
+- The verdict is a field of its own (`scan` in the metadata). A client cannot
+  set it: custom metadata named `scan` stays custom metadata.
+- A finding never holds the secret: only its kind, its position and a hint
+  (`AKIA…RL3D`, `visa …1111`). Findings are logged and shown in Kibana.
+
+**The scanner is boxed in.** It parses files anyone may upload, so in
+Kubernetes:
+- only the controller may connect to it, and it may connect nowhere: a
+  network policy denies all egress;
+- it has no service account token and no credentials, runs as a non-root
+  user, has a read-only filesystem and no Linux capabilities;
+- it is stateless: it scales from 1 to 5 pods at 70% of its 100m CPU
+  request, and is replaced with no downtime.
+
+**In Kibana** the security dashboard has a scanning row:
+- uploads scanned, infected uploads, uploads with secrets, downloads blocked;
+- the verdicts over time;
+- the quarantined and sensitive files, with their owners.
+
+The events are `scan.infected` and `scan.sensitive` (security events),
+`download.blocked`, and `scan.clean`.
+
+To add a rule, put a `.yar` file in `scanner/rules/`: each rule needs a
+`description` and a `severity` in its `meta` (a test checks). The verdict
+records a fingerprint of the rules that gave it.
+
 ## 8. Run the tests
 
 ```powershell

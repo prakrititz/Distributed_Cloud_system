@@ -73,7 +73,7 @@ class TestKustomization:
         used = {container(w)["image"] for w in workloads()}
         assert used == set(tags), "images must be named without a tag: the tag is set in kustomization.yaml"
         for image in used:
-            assert re.fullmatch(r"anshgupta0310/object-store-(controller|worker|web)", image)
+            assert re.fullmatch(r"anshgupta0310/object-store-(controller|worker|web|scanner)", image)
 
     def test_no_secret_is_kept_in_git(self):
         assert not [d for _, d in DOCS if d["kind"] == "Secret"]
@@ -216,9 +216,20 @@ class TestNetworkPolicies:
         (source,) = rule["from"]
         assert source["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] == "ingress-nginx"
 
+    def test_only_the_controller_reaches_the_scanner(self):
+        (rule,) = self.policies()["scanner-from-controller"]["ingress"]
+        assert rule["from"] == [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "controller"}}}]
+        assert rule["ports"] == [{"port": 5000}]
+
+    def test_the_scanner_may_connect_nowhere(self):
+        # it parses untrusted files: if one took it over, it could send nothing out
+        egress = self.policies()["scanner-no-egress"]
+        assert egress["podSelector"] == {"matchLabels": {"app.kubernetes.io/name": "scanner"}}
+        assert egress["policyTypes"] == ["Egress"] and "egress" not in egress
+
     def test_every_pod_is_covered_by_an_allow_rule(self):
         allowed = {s["podSelector"]["matchLabels"]["app.kubernetes.io/name"]
-                   for n, s in self.policies().items() if n != "default-deny-ingress"}
+                   for n, s in self.policies().items() if "Ingress" in s["policyTypes"] and s["podSelector"]}
         assert allowed == {w["metadata"]["name"] for w in workloads()}
 
 
@@ -247,8 +258,34 @@ class TestAutoscaling:
         (down,) = behavior["scaleDown"]["policies"]
         assert down["type"] == "Pods" and down["value"] == 1
 
-    def test_only_web_is_autoscaled(self):
+    def test_the_scanner_scales_between_1_and_5_pods_on_cpu(self):
+        spec = find("HorizontalPodAutoscaler", "scanner")["spec"]
+        assert spec["scaleTargetRef"]["name"] == "scanner"
+        assert (spec["minReplicas"], spec["maxReplicas"]) == (1, 5)
+        (metric,) = spec["metrics"]
+        assert metric["resource"]["target"] == {"type": "Utilization", "averageUtilization": 70}
+        assert "replicas" not in find("Deployment", "scanner")["spec"]
+        assert container(find("Deployment", "scanner"))["resources"]["requests"]["cpu"] == "100m"
+
+    def test_only_the_stateless_parts_are_autoscaled(self):
         # the controller is one pod by design; every worker owns its disk
         targets = [d["spec"]["scaleTargetRef"]["name"] for _, d in DOCS if d["kind"] == "HorizontalPodAutoscaler"]
-        assert targets == ["web"]
+        assert targets == ["web", "scanner"]
         assert find("Deployment", "controller")["spec"]["replicas"] == 1
+
+
+class TestScanner:
+    def test_the_controller_finds_the_scanner_by_its_service(self):
+        url = find("ConfigMap", "object-store-config")["data"]["SCANNER_URL"]
+        service = find("Service", "scanner")["spec"]
+        assert url == f"http://scanner.object-store.svc.cluster.local:{service['ports'][0]['port']}"
+        assert service["selector"] == {"app.kubernetes.io/name": "scanner"}
+
+    def test_it_is_replaced_with_no_downtime_and_has_room_for_large_bodies(self):
+        scanner = find("Deployment", "scanner")
+        assert scanner["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"] == 0
+        mounts = {m["mountPath"] for m in container(scanner)["volumeMounts"]}
+        assert "/tmp" in mounts                       # read-only root: waitress spools bodies here
+        limit = int(env(container(scanner))["SCAN_MAX_BYTES"]["value"])
+        tmp = next(v for v in scanner["spec"]["template"]["spec"]["volumes"] if v["name"] == "tmp")
+        assert limit <= int(tmp["emptyDir"]["sizeLimit"].rstrip("Mi")) * 1024 * 1024

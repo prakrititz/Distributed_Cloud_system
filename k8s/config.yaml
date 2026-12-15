@@ -17,6 +17,8 @@ data:
   ADMINS: "admin"
   ALLOW_REGISTRATION: "1"
   QUOTA_PER_CLIENT: "0"              # bytes per client, 0 = no limit
+  # every upload is scanned (scanner.yaml); infected objects cannot be downloaded
+  SCANNER_URL: "http://scanner.object-store.svc.cluster.local:5000"
   # logs: one JSON object per line, for Filebeat -> Logstash -> Elasticsearch
   LOG_FORMAT: "json"
   # requests reach the controller through two proxies (the ingress, then the

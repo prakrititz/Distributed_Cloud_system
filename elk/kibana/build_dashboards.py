@@ -233,6 +233,26 @@ corrupt_where = table("objstore-corrupt-where", "Corrupt chunks, by where they w
                       {"pod": top("kubernetes.pod.name", "Pod", "n", size=10, other=False), "n": count("Corrupt chunks")},
                       query='app.event : "chunk.corrupt"')
 
+# upload scanning (scanner/, controller/scanning.py)
+VERDICTS = 'app.event : ("scan.clean" or "scan.infected" or "scan.sensitive" or "scan.unscannable")'
+scanned_tile = tile("objstore-scanned", "Uploads scanned", "verdicts given", VERDICTS)
+infected_tile = tile("objstore-infected", "Infected uploads", "quarantined", 'app.event : "scan.infected"')
+sensitive_tile = tile("objstore-sensitive", "Uploads with secrets", "owner only", 'app.event : "scan.sensitive"')
+blocked_tile = tile("objstore-blocked", "Downloads blocked", "by a verdict", 'app.event : "download.blocked"')
+
+verdicts = xy("objstore-verdicts", "Upload scan verdicts",
+              {"t": over_time(), "v": top("app.verdict", "Verdict", "n", size=4, other=False), "n": count("Uploads")},
+              x="t", ys=["n"], split="v", query=VERDICTS,
+              description="What the scanner said about each upload: clean, infected (YARA rule), sensitive (secrets)")
+
+flagged = table("objstore-flagged", "Quarantined and sensitive files",
+                {"name": top("app.name", "File", "n", size=20, other=False),
+                 "owner": top("app.client", "Owner", "n", size=10, other=False),
+                 "verdict": top("app.verdict", "Verdict", "n", size=2, other=False),
+                 "n": count("Times")},
+                query='app.event : ("scan.infected" or "scan.sensitive")',
+                description="Which files the scanner flagged, and whose they are (the findings are on the object)")
+
 security_search = saved_search("objstore-security-log", "Security events", SECURITY,
                                ["app.event", "app.reason", "app.remote_addr", "app.path", "message"])
 
@@ -247,8 +267,11 @@ operations = dashboard(
 
 security = dashboard(
     "objstore-security", "Object store: security",
-    "Failed sign-ins, floods, forbidden access and corrupt data (the events logged with security: true)",
+    "Failed sign-ins, floods, forbidden access, corrupt data and what the upload scanner found "
+    "(the events logged with security: true)",
     [[(failed_tile, 12, 7), (limited_tile, 12, 7), (forbidden_tile, 12, 7), (corrupt_tile, 12, 7)],
+     [(scanned_tile, 12, 7), (infected_tile, 12, 7), (sensitive_tile, 12, 7), (blocked_tile, 12, 7)],
+     [(verdicts, 24, 14), (flagged, 24, 14)],
      [(security_events, 24, 14), (refused_by_client, 24, 14)],
      [(refused, 24, 12), (corrupt_where, 24, 12)],
      [(security_search, 48, 14)]])
@@ -257,7 +280,8 @@ OBJECTS = [data_view,
            requests_tile, errors_tile, workers_down_tile, repaired_tile, by_route, latency, traffic,
            versions, worker_events, repairs, warnings_search,
            failed_tile, limited_tile, forbidden_tile, corrupt_tile, security_events, refused_by_client,
-           refused, corrupt_where, security_search,
+           refused, corrupt_where, scanned_tile, infected_tile, sensitive_tile, blocked_tile, verdicts, flagged,
+           security_search,
            operations, security]
 
 

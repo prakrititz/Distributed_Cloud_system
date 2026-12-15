@@ -27,13 +27,15 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from config import (ADMINS, ALLOW_REGISTRATION, API_KEYS, AUTH_REQUIRED, AUTO_REPAIR_GRACE, CHUNK_CACHE_MB, CHUNK_SIZE,
                     HEARTBEAT_INTERVAL, MAX_TRANSFERS, MAX_TRANSFERS_PER_CLIENT, METADATA_PATH, NODE_ADDRESSES,
                     ORPHAN_MIN_AGE, PROXY_HOPS, QUOTA_PER_CLIENT, RATE_BURST, RATE_PER_CLIENT,
-                    REGISTRATIONS_PER_MINUTE, REPLICATION_FACTOR)
+                    REGISTRATIONS_PER_MINUTE, REPLICATION_FACTOR, SCAN_RETRY_SECONDS, SCAN_THREADS,
+                    SCAN_TIMEOUT, SCANNER_URL)
 from controller.access import CLIENT_ID_PATTERN, ClientRegistry, ClientSlots, KeyRing, RateLimiter
 from controller.activity import ActivityLog
 from controller.chunk_cache import ChunkCache
 from controller.distributor import DEFAULT_CONTENT_TYPE, Distributor
 from controller.metadata_store import store_from_setting
 from controller.remote_node import RemoteNode
+from controller.scanning import ScannerClient, Scanning, download_refusal
 from helpers import version
 from helpers.errors import ChecksumMismatch, NodeUnavailable, QuotaExceeded
 from helpers.log import configure as configure_logging, install_access_log, log_event, security_event
@@ -63,6 +65,9 @@ distributor = Distributor([RemoteNode(node_id, url) for node_id, url in NODE_ADD
                           store=store_from_setting(METADATA_PATH),
                           cache=ChunkCache(CHUNK_CACHE_MB * 1024 * 1024))   # recently downloaded chunks
 auto_repair = {"enabled": False, "grace_seconds": AUTO_REPAIR_GRACE}   # switched on by on_start()
+# Every upload is scanned in the background (controller/scanning.py); started by on_start().
+scanning = Scanning(distributor, ScannerClient(SCANNER_URL, SCAN_TIMEOUT) if SCANNER_URL else None,
+                    threads=SCAN_THREADS, retry_seconds=SCAN_RETRY_SECONDS)
 
 
 class TransferSlots:
@@ -282,6 +287,7 @@ def object_json(meta) -> dict:
             for c in sorted(meta.chunks, key=lambda c: c.index)
         ],
         "custom": meta.custom,
+        "scan": scanning.status_of(meta),
         # who else may read it: shown to the owner (and admins) only
         **({"readers": meta.readers} if may_change(meta) else {}),
     }
@@ -417,6 +423,7 @@ def store_upload(fields, stream, filename: str, content_type: str):
 
     meta = distributor.get_object(object_id)
     activity.record(g.client, "upload", meta.object_id, meta.name, meta.size)
+    scanning.submit(object_id)                 # in the background: the answer does not wait
     return jsonify(object_json(meta)), 201
 
 
@@ -460,6 +467,7 @@ def list_objects():
             "created_at": m.created_at,
             "modified_at": m.modified_at,
             "owner": m.client_id,
+            "scan": scanning.status_of(m)["status"],
         }
         for m in page
     ])
@@ -487,9 +495,16 @@ def download_object(object_id):
     Content-Length bytes were sent: the client sees the download is
     incomplete and must not keep it.
     """
-    _, refused = find_object(object_id)
+    meta, refused = find_object(object_id)
     if refused:
         return refused
+    blocked = download_refusal(meta, meta.scan, may_change(meta))
+    if blocked:
+        security_event("download.blocked", f"client '{g.client}' was refused '{meta.name}' ({object_id}): "
+                       f"scanned {meta.scan.get('status')}", client=g.client, owner=meta.client_id,
+                       object_id=object_id, name=meta.name, verdict=meta.scan.get("status"),
+                       remote_addr=request.remote_addr)
+        return error(blocked, 403)
     refused = take_transfer_slots()
     if refused:
         return refused
@@ -901,13 +916,15 @@ def on_start(server: str) -> None:
     automatic repair and say what is running. Called below for `python app.py`,
     and by gunicorn.conf.py in the image."""
     repairing = start_auto_repair()
+    scanning.start()
     metadata = os.path.abspath(METADATA_PATH) if METADATA_PATH else "in memory only"
     log_event("service.start",
               f"version {version.VERSION} (commit {version.COMMIT}) serving with {server}; metadata: {metadata}; "
               + (f"automatic repair after a worker is down for {AUTO_REPAIR_GRACE} s" if repairing
-                 else "automatic repair off"),
+                 else "automatic repair off")
+              + (f"; uploads scanned by {SCANNER_URL}" if scanning.enabled else "; upload scanning off"),
               server=server, commit=version.COMMIT, build=version.BUILD, metadata_path=metadata,
-              auto_repair_grace=AUTO_REPAIR_GRACE if repairing else 0)
+              auto_repair_grace=AUTO_REPAIR_GRACE if repairing else 0, scanner_url=SCANNER_URL)
 
 
 if __name__ == "__main__":

@@ -173,7 +173,8 @@ CREATE TABLE IF NOT EXISTS objects (
     source_path  TEXT NOT NULL DEFAULT '',
     client_id    TEXT NOT NULL DEFAULT '',
     custom       TEXT NOT NULL DEFAULT '{}',         -- JSON object of the custom key-values
-    readers      TEXT NOT NULL DEFAULT '[]'          -- JSON list of other clients that may read it
+    readers      TEXT NOT NULL DEFAULT '[]',         -- JSON list of other clients that may read it
+    scan         TEXT NOT NULL DEFAULT '{}'          -- JSON: the upload scanner's verdict ({}: not yet)
 );
 -- the duplicate rule, kept by the database too: one object per client and path
 CREATE UNIQUE INDEX IF NOT EXISTS objects_one_per_path
@@ -244,6 +245,9 @@ class SqliteStore:
             columns = {row[1] for row in self._db.execute("PRAGMA table_info(objects)")}
             if "readers" not in columns:
                 self._db.execute("ALTER TABLE objects ADD COLUMN readers TEXT NOT NULL DEFAULT '[]'")
+            # ... and before uploads were scanned
+            if "scan" not in columns:
+                self._db.execute("ALTER TABLE objects ADD COLUMN scan TEXT NOT NULL DEFAULT '{}'")
             version = self._db.execute("SELECT value FROM info WHERE key = 'version'").fetchone()
         except sqlite3.DatabaseError as e:
             raise ValueError(f"Cannot open the metadata database {path}: {e}") from None
@@ -272,10 +276,10 @@ class SqliteStore:
                 {"object_id": row[0], "name": row[1], "size": row[2], "checksum": row[3],
                  "content_type": row[4], "created_at": row[5], "modified_at": row[6],
                  "source_path": row[7], "client_id": row[8], "custom": json.loads(row[9]),
-                 "readers": json.loads(row[10]), "chunks": chunks.get(row[0], [])}
+                 "readers": json.loads(row[10]), "scan": json.loads(row[11]), "chunks": chunks.get(row[0], [])}
                 for row in self._db.execute(
                     "SELECT object_id, name, size, checksum, content_type, created_at, modified_at, "
-                    "source_path, client_id, custom, readers FROM objects ORDER BY created_at, object_id")
+                    "source_path, client_id, custom, readers, scan FROM objects ORDER BY created_at, object_id")
             ]
 
     def load_clients(self) -> list:
@@ -369,11 +373,11 @@ class SqliteStore:
         self._db.execute("DELETE FROM objects WHERE object_id = ?", (d["object_id"],))
         self._db.execute(
             "INSERT INTO objects (object_id, name, size, checksum, content_type, created_at, modified_at, "
-            "source_path, client_id, custom, readers) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "source_path, client_id, custom, readers, scan) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (d["object_id"], d["name"], d["size"], d.get("checksum", ""), d.get("content_type", ""),
              d.get("created_at", ""), d.get("modified_at", ""), d.get("source_path") or "",
              d.get("client_id") or "", json.dumps(d.get("custom") or {}, sort_keys=True),
-             json.dumps(sorted(d.get("readers") or []))))
+             json.dumps(sorted(d.get("readers") or [])), json.dumps(d.get("scan") or {}, sort_keys=True)))
         chunks = d.get("chunks", [])
         self._db.executemany(
             "INSERT INTO chunks (chunk_id, object_id, idx, size, checksum) VALUES (?, ?, ?, ?, ?)",

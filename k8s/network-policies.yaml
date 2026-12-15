@@ -1,8 +1,10 @@
 # Who may talk to whom, enforced by Calico (minikube start --cni=calico).
 #
 #   outside --> ingress-nginx --> web :8080 --> controller :5000 <--> worker :5000
-#                                                        ^                |
-#                                                        +-- heartbeats --+
+#                                                   |    ^                |
+#                                                   |    +-- heartbeats --+
+#                                                   v
+#                                              scanner :5000 (may connect nowhere)
 #
 # Everything else that arrives at a pod of this namespace is dropped. Above
 # all, the workers' endpoints (which have no keys: store, read, delete any
@@ -76,3 +78,33 @@ spec:
               app.kubernetes.io/name: controller
       ports:
         - port: 5000
+---
+# The scanner reads untrusted files: only the controller may send it any ...
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: scanner-from-controller
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: scanner
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: controller
+      ports:
+        - port: 5000
+---
+# ... and it may connect nowhere: a file that took it over could not send
+# anything out, or reach the workers or the controller.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: scanner-no-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: scanner
+  policyTypes: [Egress]

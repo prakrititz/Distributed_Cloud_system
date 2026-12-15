@@ -9,7 +9,7 @@
 # The Jenkins pipeline runs this, so a build by hand and a build by Jenkins
 # are tagged the same way:
 #
-#     <registry>/object-store-controller:<tag>   (and -worker, -client, -web)
+#     <registry>/object-store-controller:<tag>   (and -worker, -client, -web, -scanner)
 #
 #     tag = <BUILD_NUMBER>-<commit>   in Jenkins, e.g. 42-ba4262b
 #           <commit>                  by hand, e.g. ba4262b
@@ -28,7 +28,7 @@
 #   REGISTRY      Docker Hub user or registry prefix (default: anshgupta0310)
 #   BUILD_NUMBER  set by Jenkins
 #   GIT_COMMIT    set by Jenkins (the full hash); otherwise read from git
-#   IMAGES        which images (default: "controller worker client web")
+#   IMAGES        which images (default: "controller worker client web scanner")
 #   PULL_BASE=1   pull the newest base images first (Jenkins does: security
 #                 fixes in the base images reach every build)
 #
@@ -55,7 +55,7 @@ for arg in "$@"; do
 done
 
 registry="${REGISTRY:-anshgupta0310}"
-images="${IMAGES:-controller worker client web}"
+images="${IMAGES:-controller worker client web scanner}"
 
 commit="${GIT_COMMIT:-$(git rev-parse HEAD)}"
 short="${commit:0:7}"

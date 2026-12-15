@@ -91,8 +91,12 @@ class TestImageContents:
         allowed = set(allowlist("Dockerfile.client.dockerignore"))
         assert allowed == {"client.py", "helpers", "requirements.txt"}
 
+    def test_the_scanner_image_contains_only_the_scanner_and_its_helpers(self):
+        assert set(allowlist("Dockerfile.scanner.dockerignore")) == {"scanner", "helpers"}
+
     @pytest.mark.parametrize("name", ["Dockerfile.controller.dockerignore", "Dockerfile.worker.dockerignore",
-                                      "Dockerfile.client.dockerignore", "Dockerfile.web.dockerignore"])
+                                      "Dockerfile.client.dockerignore", "Dockerfile.web.dockerignore",
+                                      "Dockerfile.scanner.dockerignore"])
     def test_local_data_and_caches_never_get_into_an_image(self, name):
         allowed = allowlist(name)
         assert not {"data", ".git", ".venv", "tests", ".env"} & set(allowed)
@@ -206,9 +210,10 @@ class TestComposeFile:
         assert "worker-data:" in tail and "controller-data:" in tail
 
     def test_all_images_are_built_from_this_folder(self, compose):
-        for name in ("Dockerfile.controller", "Dockerfile.worker", "Dockerfile.client", "Dockerfile.web"):
+        for name in ("Dockerfile.controller", "Dockerfile.worker", "Dockerfile.client", "Dockerfile.web",
+                     "Dockerfile.scanner"):
             assert f"dockerfile: {name}" in compose
-        assert compose.count("context: .") == 4
+        assert compose.count("context: .") == 5
 
     def test_two_clients_with_their_own_stable_ids(self, compose):
         assert "CLIENT_ID: client1" in compose and "CLIENT_ID: client2" in compose

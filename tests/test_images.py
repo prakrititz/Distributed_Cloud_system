@@ -21,7 +21,7 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "build-images.sh")
-IMAGES = ("controller", "worker", "client", "web")
+IMAGES = ("controller", "worker", "client", "web", "scanner")
 BUILD_ARGS = ("APP_VERSION", "GIT_COMMIT", "BUILD_NUMBER", "BUILD_DATE")
 
 needs_bash = pytest.mark.skipif(sys.platform == "win32" or not shutil.which("bash"), reason="needs bash")
@@ -60,7 +60,7 @@ class TestBuildScript:
         assert r.returncode == 0, r.stderr
         assert r.stdout.strip().splitlines()[-1] == "IMAGE_TAG=42-ba4262b"
         builds = [line for line in r.stdout.splitlines() if line.startswith("+ docker build")]
-        assert len(builds) == 4
+        assert len(builds) == len(IMAGES)
         for image, line in zip(IMAGES, builds):
             assert f"--file Dockerfile.{image}" in line
             assert f"--tag anshgupta0310/object-store-{image}:42-ba4262b" in line

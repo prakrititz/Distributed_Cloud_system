@@ -1,0 +1,11 @@
+# What goes into the SCANNER image. Everything is excluded first, then the few
+# things it needs are let back in ("allowlist").
+*
+
+# scanner/server.py and its rules, and the logging and version helpers
+!scanner/
+!helpers/
+
+# never copy cached bytecode, even from inside the allowed folders
+**/__pycache__
+**/*.pyc

@@ -238,8 +238,26 @@ function mayChange(owner) {
   return !me.authenticated || me.admin || owner === me.client_id;
 }
 
+/** What the upload scanner said, as the API gives it (clean, infected, ...). */
+const SCAN_LABELS = {
+  clean: "clean", infected: "infected", sensitive: "secrets inside", pending: "scanning…",
+  unscannable: "not scanned", off: "–",
+};
+
+function scanChip(status) {
+  return el("span", { class: `chip scan-${status}`, text: SCAN_LABELS[status] || status });
+}
+
+/** The API refuses these downloads; the button says so instead of failing. */
+function downloadBlocked(file) {
+  if (file.scan === "infected") return "Quarantined: the scanner found malware";
+  if (file.scan === "sensitive" && !mayChange(file.owner)) return "Holds secrets: only its owner may download it";
+  return null;
+}
+
 function fileRow(file) {
   const owner = file.owner === state.me.client_id ? "you" : (file.owner || "–");
+  const blocked = downloadBlocked(file);
   return el("tr", {},
     el("td", {}, el("button", { type: "button", class: "link", text: file.name,
                                 onclick: () => showDetails(file.object_id) })),
@@ -247,8 +265,10 @@ function fileRow(file) {
     el("td", { class: "muted", text: file.content_type }),
     el("td", { class: "muted", text: formatDate(file.created_at) }),
     el("td", { text: owner }),
+    el("td", {}, scanChip(file.scan || "off")),
     el("td", { class: "actions" },
-      el("button", { type: "button", class: "small", text: "Download",
+      el("button", { type: "button", class: "small", text: "Download", disabled: blocked !== null,
+                     title: blocked || "",
                      onclick: (event) => busy(event.currentTarget, () => download(file)) }),
       mayChange(file.owner)
         ? el("button", { type: "button", class: "small danger", text: "Delete",
@@ -364,9 +384,15 @@ function detailsContent(meta) {
     ["Owner", meta.client_id || "–"], ["Uploaded", formatDate(meta.created_at)],
     ["Changed", formatDate(meta.modified_at)], ["SHA-256", meta.checksum],
     ["Chunks", `${meta.chunk_count} × up to 1 MB, ${meta.copies_per_chunk} copies each`],
+    ["Upload scan", SCAN_LABELS[meta.scan.status] || meta.scan.status],
   ];
+  const findings = (meta.scan.findings || []).map((f) => f.type === "malware"
+    ? `${f.rule}: ${f.description}`
+    : `${f.description} at byte ${f.offset}${f.hint ? ` (${f.hint})` : ""}`);
   const parts = [
     el("dl", { class: "facts" }, facts.map(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])),
+    findings.length ? el("h3", { text: "What the scanner found" }) : null,
+    findings.length ? el("ul", { class: "findings" }, findings.map((t) => el("li", { text: t }))) : null,
     el("h3", { text: "Where every copy is" }),
     el("div", { class: "table-wrap" }, el("table", {},
       el("thead", {}, el("tr", {}, el("th", { text: "Chunk" }), el("th", { class: "num", text: "Size" }),

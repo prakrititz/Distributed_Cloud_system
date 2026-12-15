@@ -24,6 +24,7 @@ resources:
   - controller.yaml
   - worker.yaml
   - web.yaml
+  - scanner.yaml
   - autoscaling.yaml
   - ingress.yaml
   - network-policies.yaml
@@ -34,4 +35,6 @@ images:
   - name: anshgupta0310/object-store-worker
     newTag: "218c08d"
   - name: anshgupta0310/object-store-web
+    newTag: "218c08d"
+  - name: anshgupta0310/object-store-scanner
     newTag: "218c08d"

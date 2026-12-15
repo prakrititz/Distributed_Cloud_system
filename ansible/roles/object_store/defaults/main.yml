@@ -16,6 +16,7 @@ object_store_images:
   - controller
   - worker
   - web
+  - scanner
 
 # The client in ADMINS whose key the smoke test uses to list the workers.
 object_store_admin_client: admin

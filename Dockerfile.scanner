@@ -1,0 +1,47 @@
+# The SCANNER image: scanner/ (YARA rules and secret patterns) + helpers/.
+#
+# Reads uploaded files for the controller and says clean, infected or
+# sensitive. Keeps nothing, holds no credentials, runs as a non-root user.
+#
+#     docker build -f Dockerfile.scanner -t object-store-scanner .
+#
+# Which files go in is decided by Dockerfile.scanner.dockerignore.
+
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+# yara-python comes as a wheel with libyara built in: no compiler needed.
+COPY scanner/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+# Settings (scanner/server.py): HOST, PORT, SCANNER_THREADS, SCAN_MAX_BYTES,
+# LOG_FORMAT (json: one JSON object per line, for the ELK stack)
+ENV HOST=0.0.0.0 \
+    PORT=5000 \
+    LOG_FORMAT=json
+
+RUN useradd --create-home --uid 10001 app
+USER app
+
+EXPOSE 5000
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/health' % os.environ.get('PORT', '5000'), timeout=2)"]
+
+# Which build this is (helpers/version.py); scripts/build-images.sh passes them.
+ARG APP_VERSION=dev
+ARG GIT_COMMIT=unknown
+ARG BUILD_NUMBER=
+ARG BUILD_DATE=
+ENV APP_VERSION=$APP_VERSION \
+    GIT_COMMIT=$GIT_COMMIT \
+    BUILD_NUMBER=$BUILD_NUMBER \
+    BUILD_DATE=$BUILD_DATE
+
+CMD ["python", "-m", "scanner.server"]

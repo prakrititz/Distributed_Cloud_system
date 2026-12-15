@@ -5,8 +5,8 @@
 # web.yaml sets no replica count, so a deploy never resets the number of pods
 # the autoscaler chose.
 #
-# Only web scales: the controller is one pod by design (its state is in
-# memory) and every worker owns its disk and its name.
+# web and the scanner scale; the controller is one pod by design (its state is
+# in memory) and every worker owns its disk and its name.
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -37,6 +37,42 @@ spec:
           periodSeconds: 15
     # Down only after the load has been lower for 2 minutes, one pod every
     # 30 s, so a short lull does not remove pods that are needed again soon.
+    scaleDown:
+      stabilizationWindowSeconds: 120
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 30
+---
+# The scanner: 1 pod at rest, up to 5 while many uploads are being scanned
+# (CPU over 70% of the 100m each pod requests, scanner.yaml).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: scanner
+  labels:
+    app.kubernetes.io/name: scanner
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: scanner
+  minReplicas: 1
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 15
     scaleDown:
       stabilizationWindowSeconds: 120
       policies:

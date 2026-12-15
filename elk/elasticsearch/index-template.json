@@ -41,6 +41,10 @@
             "upstream_s": {"type": "keyword"},
             "reason": {"type": "keyword"},
             "worker": {"type": "keyword"},
+            "name": {"type": "keyword"},
+            "verdict": {"type": "keyword"},
+            "rules": {"type": "keyword"},
+            "secret_kinds": {"type": "keyword"},
             "node": {"type": "keyword"}
           }
         }

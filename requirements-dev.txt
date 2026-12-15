@@ -1,4 +1,5 @@
 -r requirements.txt
 -r dashboard/requirements.txt
+-r scanner/requirements.txt
 pytest>=8
 pyyaml>=6
