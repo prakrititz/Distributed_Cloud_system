@@ -20,6 +20,7 @@
     rollback_reason: >-
       the chaos gate failed{{ (' in build ' ~ lookup('ansible.builtin.env', 'BUILD_NUMBER')) if lookup('ansible.builtin.env', 'BUILD_NUMBER') else '' }}
     rollback_timeout: 600
+    rollback_settle_timeout: 180
     # how many workers there should be: what k8s/worker.yaml asks for
     rollback_workers: >-
       {{ (lookup('ansible.builtin.file', rollback_repo_root ~ '/k8s/worker.yaml') | from_yaml_all
@@ -50,6 +51,35 @@
         namespace: "{{ rollback_namespace }}"
         replicas: "{{ rollback_workers | int }}"
         wait: false
+
+    # The gate kills workers just before this runs, and they are recreated
+    # while it runs. A StatefulSet whose template changes while a pod is
+    # missing recreates that pod at the old revision (its ordinal is below the
+    # count of pods still at the old revision), the rolling update deletes it
+    # as out of date, and it comes back at the old revision again, for ever:
+    # worker-0 looped like that in a drill. So first wait until every worker is
+    # back and ready, as each was before the gate. If they are not within
+    # rollback_settle_timeout, roll back anyway.
+    - name: Wait until every worker is back and ready, before changing them
+      kubernetes.core.k8s_info:
+        kind: Pod
+        namespace: "{{ rollback_namespace }}"
+        label_selectors:
+          - app.kubernetes.io/name=worker
+      register: rollback_worker_pods
+      vars:
+        rollback_ready: >-
+          {{ rollback_worker_pods.resources
+             | rejectattr('metadata.deletionTimestamp', 'defined')
+             | map(attribute='status.conditions') | map('default', [])
+             | map('selectattr', 'type', 'eq', 'Ready') | map('selectattr', 'status', 'eq', 'True')
+             | map('list') | select | list | length }}
+      until:
+        - rollback_worker_pods.resources | length == rollback_workers | int
+        - rollback_ready | int == rollback_workers | int
+      retries: "{{ (rollback_settle_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      ignore_errors: true
 
     - name: Find the store's workloads
       kubernetes.core.k8s_info:

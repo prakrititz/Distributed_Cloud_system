@@ -405,6 +405,23 @@ def test_the_rollback_waits_checks_and_marks():
     assert verify["ansible.builtin.include_role"] == {"name": "object_store", "tasks_from": "verify.yml"}
 
 
+def test_the_rollback_waits_for_the_killed_workers_before_undoing():
+    # changing a StatefulSet while a worker the gate killed is being recreated
+    # makes it loop at the old revision: wait first, bounded, then go on anyway
+    p = play("rollback.yml")
+    names = [t["name"] for t in p["tasks"]]
+    settle = next(t for t in p["tasks"] if t["name"].startswith("Wait until every worker is back and ready"))
+    undo = next(n for n in names if n.startswith("Undo the rollout"))
+    assert names.index(settle["name"]) < names.index(undo)
+    assert settle["kubernetes.core.k8s_info"]["kind"] == "Pod"
+    assert settle["kubernetes.core.k8s_info"]["label_selectors"] == ["app.kubernetes.io/name=worker"]
+    assert all("rollback_workers | int" in u for u in settle["until"])
+    assert "deletionTimestamp" in settle["vars"]["rollback_ready"]
+    assert settle["delay"] == 5 and "rollback_settle_timeout" in settle["retries"]
+    assert settle["ignore_errors"] is True and settle["register"] == "rollback_worker_pods"
+    assert int(p["vars"]["rollback_settle_timeout"]) < int(p["vars"]["rollback_timeout"])
+
+
 def test_deploy_and_rollback_check_the_same_way():
     main = yaml.safe_load(read("ansible", "roles", "object_store", "tasks", "main.yml"))
     assert any(t.get("ansible.builtin.include_tasks") == "verify.yml" for t in main)

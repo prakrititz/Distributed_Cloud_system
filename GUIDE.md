@@ -837,6 +837,10 @@ environment. Its report is `reports/chaos.json`, archived with the build.
 **The rollback** (`ansible/rollback.yml`), when the gate fails:
 - reads the version that failed and the one before it from
   `.deploy/deployed.json`;
+- waits (up to 3 min) until every worker the gate killed is back and ready.
+  Otherwise a StatefulSet changed while a pod is being recreated brings that
+  pod back at the old revision, the rolling update deletes it, and the two
+  repeat forever (a drill build once hung on `worker-0` like this);
 - runs `kubectl rollout undo` on every Deployment and StatefulSet of the store
   still at the failed version: controller, web, scanner, and the worker
   StatefulSet, which goes back one pod at a time;
