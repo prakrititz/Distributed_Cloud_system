@@ -547,9 +547,13 @@ that fails a check is ever pushed or deployed.
 | Image scan | Trivy, all four images | a CRITICAL vulnerability that has a fix (HIGH ones are reported) |
 | Push | `build-images.sh --push-only` | the push fails; what is pushed is exactly what was scanned |
 | Deploy | `ansible-playbook deploy.yml` | the rollout or the smoke test fails: the previous version is deployed again |
+| Chaos gate | `ansible-playbook chaos-gate.yml` (section 7i) | killing a worker loses a byte, or the store does not heal: every workload is rolled back with `kubectl rollout undo` |
 
 Every build archives its reports (`reports/`: gitleaks, bandit, hadolint,
-pip-audit, Trivy, JUnit) and `.deploy/deployed.json`.
+pip-audit, Trivy, JUnit, the chaos gate) and `.deploy/deployed.json`.
+
+"Build with Parameters" offers one parameter, `ROLLBACK_DRILL`: it makes the
+chaos gate fail on purpose, to show the rollback (section 7i).
 
 **What Jenkins needs.**
 - Plugins: Pipeline, Git, GitHub, Credentials Binding, JUnit, Timestamper, HashiCorp Vault.
@@ -796,6 +800,79 @@ The events are `scan.infected` and `scan.sensitive` (security events),
 To add a rule, put a `.yar` file in `scanner/rules/`: each rule needs a
 `description` and a `severity` in its `meta` (a test checks). The verdict
 records a fingerprint of the rules that gave it.
+
+## 7i. The chaos gate and automatic rollback
+
+A deploy that passes its smoke test is not yet trusted. The store promises
+that it loses nothing when a worker dies, so after every deploy Jenkins kills
+one and checks. If the new version does not keep that promise, it is rolled
+back.
+
+**The gate** (`scripts/chaos_gate.py`, run by `ansible/chaos-gate.yml`):
+
+| Step | Passes when |
+|---|---|
+| store ready | the controller and all 4 workers answer at the version just deployed |
+| upload a test file | 2.5 MB of random bytes is stored as 3 chunks, each on 2 different workers |
+| kill a worker | the worker pod that holds most of the file is deleted with 1 s to stop (then SIGKILL): a crash, not a tidy shutdown |
+| download while the worker is gone | every byte matches (SHA-256), read from the workers (`Cache-Control: no-cache`), not from the controller's memory |
+| download while the controller counts it down | the same, once the controller has noticed |
+| the worker comes back | Kubernetes recreates the pod (same name, same disk), and it registers again at the new version |
+| both copies restored | every chunk of the file has 2 good copies again; the controller checks each copy's checksum on the worker's disk |
+| download after healing | every byte matches once more |
+
+The test file is deleted whatever happens. The gate signs in as the admin
+client, whose key comes from Vault and reaches the script only through its
+environment. Its report is `reports/chaos.json`, archived with the build.
+
+**The rollback** (`ansible/rollback.yml`), when the gate fails:
+- reads the version that failed and the one before it from
+  `.deploy/deployed.json`;
+- runs `kubectl rollout undo` on every Deployment and StatefulSet of the store
+  still at the failed version: controller, web, scanner, and the worker
+  StatefulSet, which goes back one pod at a time;
+- waits for each rollout, then requires every workload at the old version;
+- checks, as after a deploy, that the old version answers through the Ingress
+  and that all 4 workers are alive at it;
+- records what runs now in `.deploy/deployed.json`.
+
+The build stays red: the new version was rejected.
+
+**Markers in Kibana.** Every deploy, gate result and rollback is written to
+Elasticsearch as one log line (`app.service: pipeline`, events `deploy.done`,
+`chaos.passed`, `chaos.failed`, `deploy.rolled_back`). It is written with
+Logstash's own user, which may only add log lines. On the operations
+dashboard, every chart over time draws them as vertical lines labelled with
+the version:
+- blue: a deploy;
+- green: the gate passed;
+- red, dashed: the gate failed, or a rollback.
+
+A row below counts them and lists each one. If ELK is down, the marker is
+skipped with a warning: a deploy never fails because of it.
+
+**Try it by hand** (the store deployed, Vault unsealed):
+
+```bash
+cd ansible
+V="--vault-password-file ~/.ansible/vault-pass-object-store"
+ansible-playbook chaos-gate.yml $V                     # passes in about 10 s
+ansible-playbook chaos-gate.yml -e chaos_drill=true $V # kills BOTH copies of a chunk: fails
+ansible-playbook rollback.yml $V                       # the version before comes back (about 1 min)
+```
+
+In Jenkins: "Build with Parameters", tick `ROLLBACK_DRILL`, Build. Every stage
+passes up to Deploy. The gate fails, the rollback runs, and the build is red,
+with the previous version running again.
+
+The drill fails for a real reason. With both copies of a chunk gone, the
+download gets 503, "No good copy of chunk 0". That is what the gate would
+report for a release that broke replication.
+
+Measured on this machine (build `55cc53f`, then rolled back to `fd0370c`):
+- gate: passed in 10 s (the killed worker was back in 7 s);
+- drill: failed in 4 s, at "download while the worker is gone";
+- rollback: 4 workloads undone, everything checked, in about 1 minute.
 
 ## 8. Run the tests
 
