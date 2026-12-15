@@ -45,14 +45,17 @@ services:
   logstash:
     image: logstash:9.5.7
     environment:
-      LS_JAVA_OPTS: -Xms512m -Xmx512m
+      # The Beats input keeps incoming batches outside the heap, by default up
+      # to as much again as the heap: capped, so a burst of logs (a load test)
+      # cannot push heap + buffers past the container's memory
+      LS_JAVA_OPTS: -Xms512m -Xmx512m -XX:MaxDirectMemorySize=256m
       LOGSTASH_WRITER_PASSWORD: ${LOGSTASH_WRITER_PASSWORD:?run the Ansible role elk, or write .env}
     volumes:
       - ./logstash/pipeline:/usr/share/logstash/pipeline:ro
       - ./logstash/config/logstash.yml:/usr/share/logstash/config/logstash.yml:ro
     ports:
       - "${LOGSTASH_BIND:-192.168.49.1}:5044:5044"
-    mem_limit: 1g
+    mem_limit: 1280m              # heap 512m + buffers 256m + the JVM's own
     depends_on:
       elasticsearch: {condition: service_healthy}
     restart: unless-stopped

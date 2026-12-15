@@ -97,6 +97,17 @@ def test_every_service_has_a_memory_limit_above_its_heap():
     assert "mem_limit" in SERVICES["kibana"]
 
 
+def test_logstash_fits_heap_and_beats_buffers_in_its_memory():
+    # the Beats input buffers outside the heap, by default as much again as
+    # the heap: under a burst of logs that went past the old 1g limit and the
+    # container stalled
+    opts = SERVICES["logstash"]["environment"]["LS_JAVA_OPTS"]
+    heap = int(re.search(r"-Xmx(\d+)m", opts).group(1))
+    direct = int(re.search(r"-XX:MaxDirectMemorySize=(\d+)m", opts).group(1))
+    limit = int(re.fullmatch(r"(\d+)m", SERVICES["logstash"]["mem_limit"]).group(1))
+    assert limit - heap - direct >= 256          # room for the JVM's own memory
+
+
 # --- Logstash ---------------------------------------------------------------
 
 def test_logstash_writes_with_its_own_user_never_the_superuser():
