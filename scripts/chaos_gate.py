@@ -9,22 +9,32 @@ after the Deploy stage; if it fails, the deploy is rolled back
 What it does, each step timed and written to the report:
 
   1. the store answers with the expected version, and all its workers are alive
-  2. it uploads a file of random bytes: several chunks, each on two workers
-  3. it kills the worker pod that holds most of those chunks (1 s to stop,
-     then SIGKILL: a crash, not a tidy shutdown)
+  2. it uploads a file of random bytes: several chunks, each on two workers,
+     some of them on the last worker (worker-3), which it will take down
+  3. it takes worker-3 down and keeps it down: the worker StatefulSet is
+     scaled from 4 to 3 (so Kubernetes does not bring it back), and the pod is
+     crashed (1 s to stop, then SIGKILL), not shut down tidily
   4. as soon as the pod is gone, it downloads the file: every byte must
      match (SHA-256), read from the workers, not from the controller's cache
-  5. it waits until the controller counts the worker as down, and downloads again
-  6. it waits for Kubernetes to bring the worker back, at the new version
+  5. it keeps the worker down for 20 s (--hold): the controller must count it
+     as down, and a download every few seconds must still match
+  6. it scales the StatefulSet back to 4: the worker must come back with its
+     disk, at the new version
   7. it waits until every chunk of the file has its two good copies again
      (the controller checks each copy's checksum on the worker's disk)
   8. it downloads once more, then deletes the file
+
+20 s is well inside the controller's repair grace (a worker must be counted
+down for 30 s before its chunks are copied elsewhere): the gate tests
+failover, not repair. The worker count is put back whatever happens, even
+when a step fails.
 
 Any step that fails stops the gate with exit status 1. The file is deleted
 whatever happens.
 
 --drill fails the gate on purpose, for a real reason: it kills BOTH workers
-that hold the file's first chunk, so the download in step 4 cannot succeed.
+that hold the file's first chunk (Kubernetes restarts them, there is no
+hold), so the download in step 4 cannot succeed.
 It shows that the gate catches lost data and that the rollback works.
 
 Needs only Python's standard library and kubectl. The key is read from the
@@ -40,10 +50,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter
 
 FILE_SIZE = 2_621_440           # 2.5 MiB: three 1 MiB chunks
 HTTP_TIMEOUT = 60
+HOLD_SECONDS = 20               # how long the worker stays down
+DOWNLOAD_EVERY = 5              # seconds between downloads while it is down
+UPLOAD_TRIES = 5                # uploads until worker-3 holds a copy of the file
 
 
 class GateFailed(Exception):
@@ -132,6 +144,12 @@ class Cluster:
     def kill(self, name):
         self.run("delete", "pod", name, "--grace-period=1", "--wait=false")
 
+    def replicas(self, statefulset):
+        return int(self.run("get", "statefulset", statefulset, "-o", "jsonpath={.spec.replicas}"))
+
+    def scale(self, statefulset, replicas):
+        self.run("scale", "statefulset", statefulset, f"--replicas={replicas}")
+
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
@@ -153,12 +171,6 @@ def wait_for(what, check, timeout, interval=2.0):
         time.sleep(interval)
 
 
-def holders(meta):
-    """How many of the object's chunk copies each worker holds, most first."""
-    counts = Counter(node for chunk in meta["chunks"] for node in chunk["replicas"])
-    return [node for node, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
-
-
 def object_chunks_healthy(report, object_id, chunk_count):
     """Every chunk of the object has its full number of good copies."""
     chunks = [c for c in report.get("chunks", []) if c.get("object_id") == object_id]
@@ -166,13 +178,16 @@ def object_chunks_healthy(report, object_id, chunk_count):
 
 
 class Gate:
-    def __init__(self, store, cluster, version, drill=False, size=FILE_SIZE, timeouts=None, out=sys.stdout):
+    def __init__(self, store, cluster, version, drill=False, size=FILE_SIZE, timeouts=None, out=sys.stdout,
+                 hold=HOLD_SECONDS, statefulset="worker"):
         self.store, self.cluster, self.version, self.drill, self.size = store, cluster, version, drill, size
+        self.hold, self.statefulset = hold, statefulset
+        self.scaled_from = None          # the worker count to put back, while scaled down
         self.timeouts = {"workers": 120, "down": 30, "back": 300, "copies": 180, **(timeouts or {})}
         self.out = out
         self.steps = []
-        self.report = {"version": version, "url": store.url, "drill": drill, "passed": False,
-                       "steps": self.steps}
+        self.report = {"version": version, "url": store.url, "drill": drill, "hold_seconds": hold,
+                       "passed": False, "steps": self.steps}
 
     def say(self, line):
         print(line, file=self.out, flush=True)
@@ -199,6 +214,21 @@ class Gate:
                              f"expected {len(data)} bytes, sha256 {sha256(data)[:12]}…")
         return f"{len(got)} bytes, sha256 {sha256(got)[:12]}… matches"
 
+    def restore_workers(self):
+        """Put the worker count back if the gate scaled it down (also after a failure)."""
+        if self.scaled_from is None:
+            return
+        try:
+            self.cluster.scale(self.statefulset, self.scaled_from)
+            self.say(f"  (worker StatefulSet back to {self.scaled_from} replicas)")
+            self.scaled_from = None
+        except GateFailed as e:
+            self.say(f"  (COULD NOT scale the workers back to {self.scaled_from}: {e}; "
+                     f"run: kubectl -n {self.cluster.namespace} scale statefulset {self.statefulset} "
+                     f"--replicas={self.scaled_from})")
+            self.report["error"] = (self.report.get("error", "") + f"; workers left at {self.scaled_from - 1}").lstrip("; ")
+            self.report["passed"] = False
+
     def run(self):
         self.object_id = None
         started = time.monotonic()
@@ -206,11 +236,13 @@ class Gate:
         try:
             self._run()
             self.report["passed"] = True
-            self.say(f"PASSED: {self.version} kept every byte while a worker was killed, and healed itself")
+            self.say(f"PASSED: {self.version} kept every byte while a worker was down for {self.hold:g} s, "
+                     "and healed itself")
         except GateFailed as e:
             self.report["error"] = str(e)
             self.say(f"FAILED: {e}")
         finally:
+            self.restore_workers()
             if self.object_id:
                 try:
                     self.store.delete(self.object_id)
@@ -236,14 +268,28 @@ class Gate:
         self.step("store ready", ready)
 
         data = os.urandom(self.size)
+        if self.drill:
+            target = None
+        else:
+            self.workers_wanted = self.cluster.replicas(self.statefulset)
+            target = f"{self.statefulset}-{self.workers_wanted - 1}"   # the one scaling down removes
 
         def upload():
-            meta = self.store.upload(f"chaos-gate-{version}-{int(time.time())}.bin", data)
-            self.object_id = meta["object_id"]
-            meta = self.store.metadata(self.object_id)
+            for attempt in range(1, UPLOAD_TRIES + 1):
+                meta = self.store.upload(f"chaos-gate-{version}-{int(time.time())}.bin", data)
+                self.object_id = meta["object_id"]
+                meta = self.store.metadata(self.object_id)
+                if target is None or any(target in c["replicas"] for c in meta["chunks"]):
+                    break
+                # none of its chunks is on the worker that will go down: try again
+                self.store.delete(self.object_id)
+                self.object_id = None
+            else:
+                raise GateFailed(f"{UPLOAD_TRIES} uploads and none had a copy on {target}")
             self.meta = meta
             self.report["object"] = {"object_id": self.object_id, "size": meta["size"],
-                                     "chunks": meta["chunk_count"], "copies_per_chunk": meta["copies_per_chunk"]}
+                                     "chunks": meta["chunk_count"], "copies_per_chunk": meta["copies_per_chunk"],
+                                     "uploads": attempt}
             if meta["checksum"] != sha256(data):
                 raise GateFailed("the store recorded a different checksum than the file's")
             spread = {c["index"]: c["replicas"] for c in meta["chunks"]}
@@ -252,39 +298,64 @@ class Gate:
             return f"{meta['size']} bytes in {meta['chunk_count']} chunks: {spread}"
         self.step("upload a test file", upload)
 
-        if self.drill:
-            victims = sorted(set(self.meta["chunks"][0]["replicas"]))
-        else:
-            victims = holders(self.meta)[:1]
+        victims = sorted(set(self.meta["chunks"][0]["replicas"])) if self.drill else [target]
         self.report["killed"] = victims
         before = {}
 
         def kill():
+            if not self.drill:
+                # fewer replicas first, so Kubernetes does not start it again
+                self.scaled_from = self.workers_wanted
+                self.cluster.scale(self.statefulset, self.workers_wanted - 1)
             for pod in victims:
                 before[pod] = self.cluster.pod(pod)[0]
                 self.cluster.kill(pod)
-            # gone: the old pod no longer exists (its replacement may be starting)
+            # gone: the old pod no longer exists (in the drill, its replacement may be starting)
             for pod in victims:
                 wait_for(f"pod {pod} stopped", lambda pod=pod: self.cluster.pod(pod)[0] != before[pod],
                          t["down"], interval=0.5)
-            return f"killed pod {', '.join(victims)}" + (" (drill: both copies of chunk 0)" if self.drill else
-                                                         " (it holds the most copies of the file)")
-        self.step("kill a worker", kill)
+            self.down_at = time.monotonic()
+            if self.drill:
+                return f"killed pod {', '.join(victims)} (drill: both copies of chunk 0)"
+            held = sum(1 for c in self.meta["chunks"] if target in c["replicas"])
+            return (f"{target} crashed and kept away (StatefulSet {self.workers_wanted} -> {self.workers_wanted - 1}); "
+                    f"it held {held} of the file's {self.meta['chunk_count']} chunks")
+        self.step("take a worker down", kill)
 
         self.step("download while the worker is gone",
-                  lambda: self.check_download(data, "right after the kill"))
+                  lambda: self.check_download(data, "right after the crash"))
+
+        def hold():
+            wait_for("the controller counts it as down",
+                     lambda: any(w["node"] in victims and not w.get("alive") for w in self.store.nodes()),
+                     min(t["down"], self.hold), interval=1)
+            noticed = round(time.monotonic() - self.down_at, 1)
+            downloads = 1
+            self.check_download(data, "while it was down")
+            while time.monotonic() - self.down_at < self.hold:
+                time.sleep(min(DOWNLOAD_EVERY, max(0.0, self.hold - (time.monotonic() - self.down_at))))
+                if self.cluster.pod(target)[0] is not None:
+                    raise GateFailed(f"{target} came back while it should have been held down")
+                self.check_download(data, f"{time.monotonic() - self.down_at:.0f} s into the outage")
+                downloads += 1
+            return (f"{target} down {time.monotonic() - self.down_at:.0f} s; the controller counted it down after "
+                    f"{noticed} s; {downloads} downloads, every byte matched")
 
         def seen_down():
-            try:
-                wait_for("the controller counts it as down",
-                         lambda: any(w["node"] in victims and not w.get("alive") for w in self.store.nodes()),
-                         t["down"], interval=1)
-            except GateFailed:
-                return "the controller never saw it down (it came back within its heartbeat timeout)"
+            wait_for("the controller counts it as down",
+                     lambda: any(w["node"] in victims and not w.get("alive") for w in self.store.nodes()),
+                     t["down"], interval=1)
             return f"controller: {', '.join(victims)} down; " + self.check_download(data, "while it was down")
-        self.step("download while the controller counts it down", seen_down)
+
+        if self.drill:
+            self.step("download while the controller counts it down", seen_down)
+        else:
+            self.step(f"keep it down for {self.hold:g} s", hold)
 
         def back():
+            if not self.drill:
+                self.cluster.scale(self.statefulset, self.scaled_from)
+                self.scaled_from = None
             for pod in victims:
                 wait_for(f"pod {pod} recreated and ready",
                          lambda pod=pod: (lambda uid, ok: uid and uid != before[pod] and ok)(*self.cluster.pod(pod)),
@@ -293,7 +364,8 @@ class Gate:
                      lambda: all(w.get("alive") and w.get("version") == version
                                  for w in self.store.nodes() if w["node"] in victims),
                      t["back"])
-            return f"{', '.join(victims)} recreated by Kubernetes, registered again at {version}"
+            how = "recreated by Kubernetes" if self.drill else f"scaled back to {self.workers_wanted}, same disk"
+            return f"{', '.join(victims)} {how}, registered again at {version}"
         self.step("the worker comes back", back)
 
         def copies():
@@ -314,6 +386,9 @@ def main(argv=None):
     parser.add_argument("--namespace", default="object-store")
     parser.add_argument("--kubectl", default=os.environ.get("KUBECTL", "kubectl"))
     parser.add_argument("--report", help="write the result as JSON here")
+    parser.add_argument("--hold", type=float, default=HOLD_SECONDS,
+                        help=f"seconds the worker stays down (default {HOLD_SECONDS}; keep it under the repair grace, 30)")
+    parser.add_argument("--statefulset", default="worker", help="the workers' StatefulSet")
     parser.add_argument("--drill", action="store_true",
                         help="kill both copies of a chunk, so the gate fails (to try the rollback)")
     args = parser.parse_args(argv)
@@ -322,7 +397,8 @@ def main(argv=None):
     if not key:
         parser.error("set OBJSTORE_KEY to an admin's API key")
 
-    gate = Gate(Store(args.url, key), Cluster(args.namespace, args.kubectl), args.version, drill=args.drill)
+    gate = Gate(Store(args.url, key), Cluster(args.namespace, args.kubectl), args.version, drill=args.drill,
+                hold=args.hold, statefulset=args.statefulset)
     passed = gate.run()
     if args.report:
         os.makedirs(os.path.dirname(os.path.abspath(args.report)), exist_ok=True)

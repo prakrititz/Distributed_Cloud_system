@@ -1,8 +1,8 @@
 # The chaos gate: proves that the version deploy.yml just deployed survives
-# losing a storage worker (scripts/chaos_gate.py: upload a file, kill the
-# worker pod that holds most of it, check every byte while it is gone, and
-# that both copies are back afterwards). Jenkins runs it after the Deploy
-# stage; if it fails, Jenkins runs rollback.yml.
+# losing a storage worker (scripts/chaos_gate.py: upload a file, crash the
+# last worker and keep it down for 20 s, check every byte meanwhile, then
+# bring it back and check both copies are there). Jenkins runs it after the
+# Deploy stage; if it fails, Jenkins runs rollback.yml.
 #
 #     cd ansible
 #     ansible-playbook chaos-gate.yml --vault-password-file <file>
@@ -22,6 +22,12 @@
     chaos_namespace: object-store
     # true: kill both copies of a chunk, so the gate fails (to try the rollback)
     chaos_drill: false
+    # how long the worker stays down (s): under the controller's repair grace (30)
+    chaos_hold: 20
+    # how many workers there should be: what k8s/worker.yaml asks for
+    chaos_workers: >-
+      {{ (lookup('ansible.builtin.file', chaos_repo_root ~ '/k8s/worker.yaml') | from_yaml_all
+          | selectattr('kind', 'eq', 'StatefulSet') | first).spec.replicas }}
   environment:
     PATH: "{{ lookup('ansible.builtin.env', 'PATH') }}:/usr/local/bin:/snap/bin"
   tasks:
@@ -30,13 +36,23 @@
         argv: >-
           {{ [ansible_python_interpreter | default('python3'), chaos_repo_root ~ '/scripts/chaos_gate.py',
               '--url', chaos_deployed.url, '--version', chaos_deployed.image_tag,
-              '--namespace', chaos_namespace, '--report', chaos_report]
+              '--namespace', chaos_namespace, '--report', chaos_report, '--hold', chaos_hold | string]
              + (['--drill'] if chaos_drill | bool else []) }}
       environment:
         OBJSTORE_KEY: "{{ object_store_api_keys[chaos_admin_client] }}"
       register: chaos_gate
       changed_when: false
       failed_when: false
+
+    # The gate puts the worker count back itself, even when a step fails; this
+    # covers a gate that died half-way
+    - name: Make sure every worker is wanted again, as many as {{ chaos_workers }}
+      kubernetes.core.k8s_scale:
+        kind: StatefulSet
+        name: worker
+        namespace: "{{ chaos_namespace }}"
+        replicas: "{{ chaos_workers | int }}"
+        wait: false
 
     - name: What the gate saw
       ansible.builtin.debug:

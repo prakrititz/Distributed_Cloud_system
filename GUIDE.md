@@ -547,7 +547,7 @@ that fails a check is ever pushed or deployed.
 | Image scan | Trivy, all four images | a CRITICAL vulnerability that has a fix (HIGH ones are reported) |
 | Push | `build-images.sh --push-only` | the push fails; what is pushed is exactly what was scanned |
 | Deploy | `ansible-playbook deploy.yml` | the rollout or the smoke test fails: the previous version is deployed again |
-| Chaos gate | `ansible-playbook chaos-gate.yml` (section 7i) | killing a worker loses a byte, or the store does not heal: every workload is rolled back with `kubectl rollout undo` |
+| Chaos gate | `ansible-playbook chaos-gate.yml` (section 7i) | a worker down for 20 s costs a byte, or the store does not heal: every workload is rolled back with `kubectl rollout undo` |
 
 Every build archives its reports (`reports/`: gitleaks, bandit, hadolint,
 pip-audit, Trivy, JUnit, the chaos gate) and `.deploy/deployed.json`.
@@ -804,8 +804,8 @@ records a fingerprint of the rules that gave it.
 ## 7i. The chaos gate and automatic rollback
 
 A deploy that passes its smoke test is not yet trusted. The store promises
-that it loses nothing when a worker dies, so after every deploy Jenkins kills
-one and checks. If the new version does not keep that promise, it is rolled
+that it loses nothing when a worker dies, so after every deploy Jenkins takes
+one down for 20 s and checks. If the new version does not keep that promise, it is rolled
 back.
 
 **The gate** (`scripts/chaos_gate.py`, run by `ansible/chaos-gate.yml`):
@@ -813,15 +813,24 @@ back.
 | Step | Passes when |
 |---|---|
 | store ready | the controller and all 4 workers answer at the version just deployed |
-| upload a test file | 2.5 MB of random bytes is stored as 3 chunks, each on 2 different workers |
-| kill a worker | the worker pod that holds most of the file is deleted with 1 s to stop (then SIGKILL): a crash, not a tidy shutdown |
+| upload a test file | 2.5 MB of random bytes is stored as 3 chunks, each on 2 different workers, at least one of them on `worker-3` (it uploads again, up to 5 times, until one is) |
+| take a worker down | the worker StatefulSet is scaled from 4 to 3, so Kubernetes does not start `worker-3` again, and the pod is deleted with 1 s to stop (then SIGKILL): a crash, not a tidy shutdown |
 | download while the worker is gone | every byte matches (SHA-256), read from the workers (`Cache-Control: no-cache`), not from the controller's memory |
-| download while the controller counts it down | the same, once the controller has noticed |
-| the worker comes back | Kubernetes recreates the pod (same name, same disk), and it registers again at the new version |
+| keep it down for 20 s | the controller counts `worker-3` as down, the pod stays gone, and a download every 5 s still matches byte for byte |
+| the worker comes back | scaled back to 4: `worker-3` returns with the same name and the same disk, and registers again at the new version |
 | both copies restored | every chunk of the file has 2 good copies again; the controller checks each copy's checksum on the worker's disk |
 | download after healing | every byte matches once more |
 
-The test file is deleted whatever happens. The gate signs in as the admin
+Why 20 s: long enough that the controller notices the worker is gone and
+serves everything from the other copies for a while, and short enough to stay
+inside the controller's repair grace. A worker must be counted down for 30 s
+before its chunks are copied elsewhere, so the gate tests failover, not
+repair. Change it with `-e chaos_hold=<seconds>`.
+
+The test file is deleted whatever happens, and the worker count is put back
+even when a step fails. If the gate itself dies half-way, the playbook (and
+`rollback.yml`) scale the workers back to what `k8s/worker.yaml` asks for.
+The gate signs in as the admin
 client, whose key comes from Vault and reaches the script only through its
 environment. Its report is `reports/chaos.json`, archived with the build.
 
@@ -856,7 +865,7 @@ skipped with a warning: a deploy never fails because of it.
 ```bash
 cd ansible
 V="--vault-password-file ~/.ansible/vault-pass-object-store"
-ansible-playbook chaos-gate.yml $V                     # passes in about 10 s
+ansible-playbook chaos-gate.yml $V                     # passes in about 35 s
 ansible-playbook chaos-gate.yml -e chaos_drill=true $V # kills BOTH copies of a chunk: fails
 ansible-playbook rollback.yml $V                       # the version before comes back (about 1 min)
 ```
@@ -869,10 +878,15 @@ The drill fails for a real reason. With both copies of a chunk gone, the
 download gets 503, "No good copy of chunk 0". That is what the gate would
 report for a release that broke replication.
 
-Measured on this machine (build `55cc53f`, then rolled back to `fd0370c`):
-- gate: passed in 10 s (the killed worker was back in 7 s);
-- drill: failed in 4 s, at "download while the worker is gone";
+Measured on this machine:
+- gate: passed in 33 s: `worker-3` down 20 s with 5 downloads, all byte-identical;
+  back 9 s after the scale-up (the controller logged it down for 24 s, and
+  started no repair);
+- drill: failed in 5 s, at "download while the worker is gone";
 - rollback: 4 workloads undone, everything checked, in about 1 minute.
+
+In the drill Kubernetes restarts both killed workers at once (there is no
+hold): the download fails before they are back.
 
 ## 8. Run the tests
 

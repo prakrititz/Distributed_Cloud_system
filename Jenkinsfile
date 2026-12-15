@@ -4,7 +4,8 @@
 //   Checkout -> Secret scan -> Static checks (bandit, hadolint, ansible-lint,
 //   pip-audit) -> Unit tests -> Cluster tests -> Build images -> Image scan
 //   (Trivy) -> Push -> Deploy (Ansible; rolled back if it fails) -> Chaos gate
-//   (kill a worker under the new version; rolled back if data is lost)
+//   (a worker crashed and kept down 20 s under the new version; rolled back if
+//   data is lost)
 //
 // Any gate that fails stops the build before anything is pushed or deployed.
 // After the deploy, the chaos gate decides whether the new version stays:
@@ -256,9 +257,10 @@ pipeline {
             }
             steps {
                 withCredentials([file(credentialsId: 'ansible-vault-pass', variable: 'VAULT_PASS')]) {
-                    // upload a file, kill the worker that holds most of it,
-                    // check every byte while it is gone and that both copies
-                    // come back (scripts/chaos_gate.py); report: reports/chaos.json
+                    // upload a file, crash a worker that holds some of it and
+                    // keep it down for 20 s, checking every byte meanwhile, then
+                    // bring it back and check both copies are there
+                    // (scripts/chaos_gate.py); report: reports/chaos.json
                     sh '''
                         cd ansible
                         ansible-playbook chaos-gate.yml -e chaos_drill="$CHAOS_DRILL" --vault-password-file "$VAULT_PASS"

@@ -20,6 +20,10 @@
     rollback_reason: >-
       the chaos gate failed{{ (' in build ' ~ lookup('ansible.builtin.env', 'BUILD_NUMBER')) if lookup('ansible.builtin.env', 'BUILD_NUMBER') else '' }}
     rollback_timeout: 600
+    # how many workers there should be: what k8s/worker.yaml asks for
+    rollback_workers: >-
+      {{ (lookup('ansible.builtin.file', rollback_repo_root ~ '/k8s/worker.yaml') | from_yaml_all
+          | selectattr('kind', 'eq', 'StatefulSet') | first).spec.replicas }}
   environment:
     PATH: "{{ lookup('ansible.builtin.env', 'PATH') }}:/usr/local/bin:/snap/bin"
   tasks:
@@ -37,6 +41,15 @@
           - rollback_good_tag != rollback_bad_tag
         fail_msg: "Nothing to roll back to: {{ rollback_bad_tag }} was deployed on an empty cluster (or over itself)"
         quiet: true
+
+    # a chaos gate that died half-way may have left one scaled down
+    - name: Make sure every worker is wanted, as many as {{ rollback_workers }}
+      kubernetes.core.k8s_scale:
+        kind: StatefulSet
+        name: worker
+        namespace: "{{ rollback_namespace }}"
+        replicas: "{{ rollback_workers | int }}"
+        wait: false
 
     - name: Find the store's workloads
       kubernetes.core.k8s_info:

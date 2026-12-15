@@ -58,20 +58,29 @@ class FakeTime:
 
 
 class FakeCluster:
-    """Four worker pods. A killed pod is gone at once; it is recreated (new
-    uid) after `restart` seconds, unless it never comes back."""
+    """A worker StatefulSet of four pods. A killed pod is gone at once; it is
+    recreated (new uid) `restart` seconds later, but only while its index is
+    below the replica count (as Kubernetes does), and never if comes_back is
+    False. Scaling back up starts the restart time again."""
 
-    def __init__(self, clock, store, restart=10.0, comes_back=True):
+    namespace = "object-store"
+
+    def __init__(self, clock, store, restart=10.0, comes_back=True, scale_fails=False):
         self.clock, self.store, self.restart, self.comes_back = clock, store, restart, comes_back
+        self.scale_fails = scale_fails
         self.uids = {f"worker-{i}": f"uid-{i}-0" for i in range(4)}
-        self.killed_at = {}
+        self.gone_since = {}
         self.killed = []
+        self.wanted = 4
+        self.scaled = []           # (time, replicas)
 
     def pod(self, name):
-        if name in self.killed_at:
-            if not self.comes_back or self.clock.now < self.killed_at[name] + self.restart:
+        if name in self.gone_since:
+            index = int(name.rsplit("-", 1)[1])
+            if (not self.comes_back or index >= self.wanted
+                    or self.clock.now < self.gone_since[name] + self.restart):
                 return None, False
-            del self.killed_at[name]
+            del self.gone_since[name]
             n = int(self.uids[name].rsplit("-", 1)[1]) + 1
             self.uids[name] = self.uids[name].rsplit("-", 1)[0] + f"-{n}"
             self.store.down.discard(name)
@@ -79,8 +88,21 @@ class FakeCluster:
 
     def kill(self, name):
         self.killed.append(name)
-        self.killed_at[name] = self.clock.now
+        self.gone_since[name] = self.clock.now
         self.store.down.add(name)
+
+    def replicas(self, statefulset):
+        assert statefulset == "worker"
+        return self.wanted
+
+    def scale(self, statefulset, replicas):
+        if self.scale_fails and replicas > self.wanted:
+            raise chaos.GateFailed("kubectl scale statefulset worker: connection refused")
+        self.scaled.append((self.clock.now, replicas))
+        if replicas > self.wanted:
+            for name in self.gone_since:
+                self.gone_since[name] = self.clock.now
+        self.wanted = replicas
 
 
 class FakeStore:
@@ -89,23 +111,32 @@ class FakeStore:
 
     url = "http://store"
 
-    def __init__(self, clock, heal=True, corrupt=False, version=VERSION):
+    SPREAD = {0: ["worker-2", "worker-1"], 1: ["worker-3", "worker-0"], 2: ["worker-2", "worker-3"]}
+    WITHOUT_WORKER_3 = {0: ["worker-2", "worker-1"], 1: ["worker-1", "worker-0"], 2: ["worker-2", "worker-0"]}
+
+    def __init__(self, clock, heal=True, corrupt=False, version=VERSION, placements=None, notices_down=True):
         self.clock, self.heal, self.corrupt, self.running = clock, heal, corrupt, version
+        self.notices_down = notices_down
         self.down = set()
         self.data = None
         self.deleted = []
-        self.replicas = {0: ["worker-2", "worker-1"], 1: ["worker-3", "worker-0"], 2: ["worker-2", "worker-3"]}
+        self.uploads = 0
+        self.downloads = []        # times of the downloads
+        self.placements = list(placements or [])
+        self.replicas = self.SPREAD
 
     def version(self):
         return self.running
 
     def nodes(self):
-        return [{"node": f"worker-{i}", "alive": f"worker-{i}" not in self.down, "version": self.running}
-                for i in range(4)]
+        return [{"node": f"worker-{i}", "alive": f"worker-{i}" not in self.down or not self.notices_down,
+                 "version": self.running} for i in range(4)]
 
     def upload(self, name, data):
         self.data = data
-        return {"object_id": "obj-1"}
+        self.uploads += 1
+        self.replicas = self.placements.pop(0) if self.placements else self.SPREAD
+        return {"object_id": f"obj-{self.uploads}"}
 
     def metadata(self, object_id):
         return {"object_id": object_id, "size": len(self.data), "chunk_count": 3, "copies_per_chunk": 2,
@@ -113,6 +144,7 @@ class FakeStore:
                 "chunks": [{"index": i, "replicas": r} for i, r in self.replicas.items()]}
 
     def download(self, object_id):
+        self.downloads.append(self.clock.now)
         for i, replicas in self.replicas.items():
             if all(r in self.down for r in replicas):
                 raise chaos.GateFailed(f"GET /api/v1/objects/{object_id}: HTTP 503: No good copy of chunk {i}")
@@ -120,7 +152,7 @@ class FakeStore:
 
     def replication(self):
         healthy = self.heal and not self.down
-        return {"chunks": [{"object_id": "obj-1", "index": i, "status": "healthy" if healthy else "under_replicated"}
+        return {"chunks": [{"object_id": f"obj-{self.uploads}", "index": i, "status": "healthy" if healthy else "under_replicated"}
                            for i in range(3)]}
 
     def delete(self, object_id):
@@ -149,22 +181,74 @@ def test_a_healthy_store_passes_every_step(clock):
     passed, gate, store, cluster, out = run_gate(clock)
     assert passed, out
     assert [s["step"] for s in gate.steps] == [
-        "store ready", "upload a test file", "kill a worker", "download while the worker is gone",
-        "download while the controller counts it down", "the worker comes back", "both copies restored",
-        "download after healing"]
+        "store ready", "upload a test file", "take a worker down", "download while the worker is gone",
+        "keep it down for 20 s", "the worker comes back", "both copies restored", "download after healing"]
     assert all(s["ok"] for s in gate.steps)
     assert gate.report["passed"] is True and "PASSED" in out
 
 
-def test_it_kills_the_worker_that_holds_most_of_the_file(clock):
+def test_it_takes_down_the_worker_that_scaling_down_removes(clock):
     _, gate, _, cluster, _ = run_gate(clock)
-    assert cluster.killed == ["worker-2"]          # holds chunks 0 and 2
-    assert gate.report["killed"] == ["worker-2"]
+    assert cluster.killed == ["worker-3"]
+    assert gate.report["killed"] == ["worker-3"]
+    assert [n for _, n in cluster.scaled] == [3, 4]          # down to 3, then back to 4
 
 
-def test_holders_are_ordered_by_copies_then_name():
-    meta = {"chunks": [{"replicas": ["worker-3", "worker-1"]}, {"replicas": ["worker-1", "worker-0"]}]}
-    assert chaos.holders(meta) == ["worker-1", "worker-0", "worker-3"]
+def test_the_worker_is_held_down_for_20_seconds_while_every_download_matches(clock):
+    store = FakeStore(clock)
+    passed, gate, _, cluster, _ = run_gate(clock, store=store)
+    assert passed
+    (down_at, _), (up_at, _) = cluster.scaled
+    assert up_at - down_at >= 20
+    during = [t for t in store.downloads if down_at <= t < up_at]
+    assert len(during) >= 5                  # right after the crash, then every 5 s
+    assert "every byte matched" in gate.steps[4]["detail"]
+
+
+def test_kubernetes_cannot_bring_it_back_during_the_hold(clock):
+    # restart=0: Kubernetes would recreate a deleted pod at once, if the
+    # StatefulSet still wanted it
+    store = FakeStore(clock)
+    passed, gate, _, _, out = run_gate(clock, store=store, cluster=FakeCluster(clock, store, restart=0))
+    assert passed, out
+    assert "came back while it should have been held down" not in out
+
+
+def test_the_controller_must_notice_the_worker_is_down(clock):
+    passed, gate, _, cluster, _ = run_gate(clock, store=FakeStore(clock, notices_down=False))
+    assert not passed
+    assert gate.steps[-1]["step"] == "keep it down for 20 s"
+    assert cluster.wanted == 4                 # put back although the gate failed
+
+
+def test_it_uploads_again_until_the_worker_to_take_down_holds_a_copy(clock):
+    store = FakeStore(clock, placements=[FakeStore.WITHOUT_WORKER_3, FakeStore.WITHOUT_WORKER_3])
+    passed, gate, _, _, out = run_gate(clock, store=store)
+    assert passed, out
+    assert store.uploads == 3 and gate.report["object"]["uploads"] == 3
+    assert store.deleted == ["obj-1", "obj-2", "obj-3"]      # the two misses and the test file
+
+
+def test_it_gives_up_when_no_upload_lands_on_that_worker(clock):
+    store = FakeStore(clock, placements=[FakeStore.WITHOUT_WORKER_3] * 10)
+    passed, gate, _, cluster, _ = run_gate(clock, store=store)
+    assert not passed and gate.steps[-1]["step"] == "upload a test file"
+    assert cluster.killed == [] and cluster.scaled == []
+
+
+def test_the_workers_are_always_put_back(clock):
+    for store in (FakeStore(clock, corrupt=True), FakeStore(clock, heal=False)):
+        passed, _, _, cluster, _ = run_gate(clock, store=store)
+        assert not passed
+        assert cluster.wanted == 4 and cluster.scaled[-1][1] == 4
+
+
+def test_a_failure_to_put_them_back_is_reported(clock):
+    store = FakeStore(clock)
+    passed, gate, _, cluster, out = run_gate(clock, store=store, cluster=FakeCluster(clock, store, scale_fails=True))
+    assert not passed
+    assert "COULD NOT scale the workers back to 4" in out
+    assert "kubectl -n object-store scale statefulset worker --replicas=4" in out
 
 
 def test_the_test_file_is_always_deleted(clock):
@@ -182,10 +266,11 @@ def test_a_byte_that_differs_fails_the_gate(clock):
 
 def test_a_worker_that_never_comes_back_fails_the_gate(clock):
     store = FakeStore(clock)
-    passed, gate, _, _, _ = run_gate(clock, store=store, cluster=FakeCluster(clock, store, comes_back=False))
+    passed, gate, _, cluster, _ = run_gate(clock, store=store, cluster=FakeCluster(clock, store, comes_back=False))
     assert not passed
     assert gate.steps[-1]["step"] == "the worker comes back"
     assert "not within" in gate.report["error"]
+    assert cluster.wanted == 4
 
 
 def test_copies_that_are_not_restored_fail_the_gate(clock):
@@ -206,6 +291,7 @@ def test_the_drill_fails_for_a_real_reason(clock):
     passed, gate, store, cluster, out = run_gate(clock, drill=True)
     assert not passed
     assert sorted(cluster.killed) == ["worker-1", "worker-2"]        # both copies of chunk 0
+    assert cluster.scaled == []                                       # no hold in the drill
     assert gate.steps[-1]["step"] == "download while the worker is gone"
     assert "No good copy of chunk 0" in gate.report["error"]
     assert "DRILL" in out and store.deleted == ["obj-1"]
@@ -245,12 +331,13 @@ def test_the_key_is_read_from_the_environment_and_never_printed(monkeypatch, cap
 
 def test_the_gate_needs_only_the_standard_library():
     imports = set(re.findall(r"^(?:import|from) (\w+)", read("scripts", "chaos_gate.py"), re.M))
-    assert imports <= {"argparse", "hashlib", "json", "os", "subprocess", "sys", "time", "urllib", "collections"}
+    assert imports <= {"argparse", "hashlib", "json", "os", "subprocess", "sys", "time", "urllib"}
 
 
 def test_the_kill_is_a_crash_not_a_tidy_stop():
     src = read("scripts", "chaos_gate.py")
     assert '"delete", "pod", name, "--grace-period=1"' in src
+    assert "HOLD_SECONDS = 20" in src
     assert '"Cache-Control": "no-cache"' in src       # read from the workers, not the controller's cache
 
 
@@ -275,6 +362,22 @@ def test_the_gate_playbook_passes_the_key_only_through_the_environment():
     assert "api_keys" not in json.dumps(run["ansible.builtin.command"])
     assert "--drill" in json.dumps(run["ansible.builtin.command"])
     assert p["vars"]["chaos_drill"] is False
+
+
+def test_the_hold_stays_under_the_repair_grace():
+    hold = play("chaos-gate.yml")["vars"]["chaos_hold"]
+    grace = yaml.safe_load(read("k8s", "config.yaml"))["data"]["AUTO_REPAIR_GRACE"]
+    assert hold == 20 and hold < int(grace)
+    assert "'--hold', chaos_hold | string" in read("ansible", "chaos-gate.yml")
+
+
+def test_both_playbooks_put_every_worker_back():
+    for name, prefix in (("chaos-gate.yml", "chaos"), ("rollback.yml", "rollback")):
+        p = play(name)
+        scale = next(t for t in p["tasks"] if "kubernetes.core.k8s_scale" in t)["kubernetes.core.k8s_scale"]
+        assert scale["kind"] == "StatefulSet" and scale["name"] == "worker"
+        assert scale["replicas"] == "{{ %s_workers | int }}" % prefix
+        assert "k8s/worker.yaml" in p["vars"][f"{prefix}_workers"]
 
 
 def test_the_gate_playbook_marks_the_result_then_fails():
