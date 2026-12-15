@@ -3,6 +3,9 @@
 # a new pod must be ready before an old one goes (maxUnavailable: 0), and an
 # old pod keeps answering for 5 s after it was told to stop (preStop), until
 # the ingress has stopped sending it requests.
+#
+# How many pods run is up to the autoscaler (autoscaling.yaml: 2 to 6), so
+# there is no replica count here: applying this file never resets it.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,7 +14,6 @@ metadata:
     app.kubernetes.io/name: web
     app.kubernetes.io/component: frontend
 spec:
-  replicas: 2
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -55,7 +57,7 @@ spec:
               mountPath: /etc/nginx/conf.d    # the config rendered from the template at start
           resources:
             requests:
-              cpu: 50m
+              cpu: 50m                  # the autoscaler's 60% is of this
               memory: 32Mi
             limits:
               cpu: 500m

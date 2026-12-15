@@ -435,7 +435,7 @@ xdg-open http://$(minikube ip)/              # the web page, through the ingress
 |---|---|---|
 | controller | Deployment, 1 replica, `Recreate`, its own volume | its state is in memory and its metadata in SQLite: never two at once |
 | worker-0 .. 3 | StatefulSet, one volume each, headless Service `worker` | a worker keeps its name (its id in the store) and its chunks across restarts |
-| web | Deployment, 2 replicas, rolling update with `maxUnavailable: 0` | stateless: replaced with no downtime |
+| web | Deployment, 2 to 6 pods (autoscaled, section 7g), rolling update with `maxUnavailable: 0` | stateless: replaced with no downtime, scaled with its load |
 | ingress | everything to web; nginx in web passes `/api` to the controller | one way in |
 
 Which version runs is the `newTag` in `k8s/kustomization.yaml` (one tag for
@@ -669,6 +669,73 @@ docker exec -it -e VAULT_TOKEN=<root token> objstore-vault-vault-1 \
 
 KV version 2 keeps old versions of each secret (`vault kv get -version=1 ...`),
 so a mistake can be undone.
+
+## 7g. Autoscaling and load tests
+
+web scales with its load (`k8s/autoscaling.yaml`): a HorizontalPodAutoscaler
+keeps between 2 and 6 web pods so that their CPU use averages 60% of what
+each pod requests (50m). metrics-server measures the CPU.
+
+| | |
+|---|---|
+| Scales up | at once, by up to 2 pods every 15 s |
+| Scales down | only after 2 minutes of lower load, then 1 pod every 30 s |
+| Only web | the controller is one pod by design; each worker owns its disk and name |
+
+`web.yaml` sets no replica count: the autoscaler owns it, so a deploy never
+resets it. (Checked: a deploy while web had 3 pods left the autoscaler free
+to go on to 5.)
+
+```bash
+scripts/load-test.sh web                       # 300 page requests/s for 3 min: watch web scale up, then back to 2
+scripts/load-test.sh web 200 5m                # another rate and length
+scripts/load-test.sh rollout                   # downloads while web and every worker are replaced: none may fail
+kubectl -n object-store get hpa web -w         # in another terminal: the autoscaler live
+```
+
+Both run k6 (pinned, in a container) against the Ingress and write their
+summary to `reports/`; the web test also writes how the autoscaler moved
+(`reports/hpa-*.txt`).
+
+- **web** sends a fixed number of page requests per second, however fast the
+  answers come. So more pods mean less CPU per pod, which is what the
+  autoscaler aims for. It fails if more than 1% of requests fail or the 95th
+  percentile is over 0.5 s.
+- **rollout** uploads a random 2 MB object (2 chunks) as client1, then
+  downloads it twice a second, bypassing the controller's cache so every
+  chunk comes from a worker. Meanwhile it replaces every web and worker pod
+  one at a time. It fails if a single request fails or a single download
+  differs from the upload (size and SHA-256). Then it deletes the object.
+  The controller is not replaced: it is one pod, so replacing it leaves a few
+  seconds without the API (section 7c).
+
+The web test's requests are logged like any other, so they show on the
+Kibana operations dashboard (section 7e).
+
+**Measured on minikube** (this machine: a 6-CPU VM that also runs ELK,
+Jenkins and Vault).
+
+| Test | Result |
+|---|---|
+| web, 300 requests/s for 3 min | 59,855 requests, 0 failed, 95th percentile 18 ms; web went 2 → 3 → 5 pods, and back to 2 about 3 min after the load stopped |
+| rollout, twice | 242 and 243 downloads, 0 failed, every one byte-identical; web and the 4 workers replaced in 51 to 61 s; 95th percentile 83 to 98 ms |
+
+**What limits it here is the machine, not web.**
+- At 800 requests/s the whole path topped out at about 320 requests/s, and
+  the 95th percentile rose to 3.4 s. Web was not the bottleneck: its pods
+  used 65m of the 500m they may use. The time went to the kernel, moving
+  packets through Docker's bridge, Calico and the ingress, and to Logstash
+  indexing a log line per request.
+- That burst also stalled Logstash: heap plus the Beats input's buffers went
+  past its 1 GB. Its buffers are now capped and its limit raised
+  (`elk/docker-compose.yml`).
+- With the download test moving five times the data (4 MB, 5 per second), 29 of
+  1,115 downloads failed. Not one failed during the rollout itself. They
+  failed in moments when the controller saw all four workers go quiet at
+  once for 2 s. At the same times the kernel logged "soft lockup: CPU stuck
+  for 23–25 s": the hypervisor had stopped running the VM's CPUs. For the
+  demo, keep the machine otherwise idle (close browsers and editors you do
+  not need). A failed download now prints the controller's reason.
 
 ## 8. Run the tests
 

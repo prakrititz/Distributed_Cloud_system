@@ -6,6 +6,7 @@ They encode decisions that are easy to undo by accident:
 - every worker keeps its name and its own disk (StatefulSet) and registers
   under an address that resolves to it
 - web is replaced with no downtime (never fewer ready pods than wanted)
+- web's pod count belongs to the autoscaler, which a deploy never resets
 - every pod passes Pod Security "restricted", is read-only, has limits and probes
 - network policies: nothing gets in by default, the workers only from the
   controller
@@ -133,10 +134,14 @@ class TestWorkers:
 class TestWeb:
     def test_replaced_with_no_downtime(self):
         web = find("Deployment", "web")
-        assert web["spec"]["replicas"] >= 2
         rolling = web["spec"]["strategy"]["rollingUpdate"]
         assert rolling["maxUnavailable"] == 0 and rolling["maxSurge"] >= 1
         assert container(web)["lifecycle"]["preStop"]["exec"]["command"][0] == "sleep"
+
+    def test_the_autoscaler_alone_sets_how_many_pods_run(self):
+        # a replica count here would be put back on every deploy, undoing
+        # what the autoscaler chose
+        assert "replicas" not in find("Deployment", "web")["spec"]
 
     def test_it_reaches_the_controller_by_its_full_name(self):
         url = env(container(find("Deployment", "web")))["CONTROLLER_URL"]["value"]
@@ -215,3 +220,35 @@ class TestNetworkPolicies:
         allowed = {s["podSelector"]["matchLabels"]["app.kubernetes.io/name"]
                    for n, s in self.policies().items() if n != "default-deny-ingress"}
         assert allowed == {w["metadata"]["name"] for w in workloads()}
+
+
+class TestAutoscaling:
+    def hpa(self):
+        return find("HorizontalPodAutoscaler", "web")
+
+    def test_web_scales_between_2_and_6_pods_on_cpu(self):
+        spec = self.hpa()["spec"]
+        assert self.hpa()["apiVersion"] == "autoscaling/v2"
+        assert spec["scaleTargetRef"] == {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}
+        assert (spec["minReplicas"], spec["maxReplicas"]) == (2, 6)
+        (metric,) = spec["metrics"]
+        assert metric["resource"]["name"] == "cpu"
+        assert metric["resource"]["target"] == {"type": "Utilization", "averageUtilization": 60}
+
+    def test_utilisation_has_a_request_to_be_measured_against(self):
+        resources = container(find("Deployment", "web"))["resources"]
+        assert resources["requests"]["cpu"] == "50m"
+        assert resources["limits"]["cpu"]           # room above the request to absorb a burst
+
+    def test_it_scales_up_at_once_and_down_slowly(self):
+        behavior = self.hpa()["spec"]["behavior"]
+        assert behavior["scaleUp"]["stabilizationWindowSeconds"] == 0
+        assert behavior["scaleDown"]["stabilizationWindowSeconds"] >= 60
+        (down,) = behavior["scaleDown"]["policies"]
+        assert down["type"] == "Pods" and down["value"] == 1
+
+    def test_only_web_is_autoscaled(self):
+        # the controller is one pod by design; every worker owns its disk
+        targets = [d["spec"]["scaleTargetRef"]["name"] for _, d in DOCS if d["kind"] == "HorizontalPodAutoscaler"]
+        assert targets == ["web"]
+        assert find("Deployment", "controller")["spec"]["replicas"] == 1
