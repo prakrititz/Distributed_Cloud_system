@@ -273,8 +273,7 @@ pipeline {
                         sh '''
                             echo "The chaos gate failed for $IMAGE_TAG: rolling back"
                             cd ansible
-                            ansible-playbook rollback.yml -e rollback_reason="the chaos gate failed in build $BUILD_NUMBER" \
-                                --vault-password-file "$VAULT_PASS"
+                            ansible-playbook rollback.yml --vault-password-file "$VAULT_PASS"
                         '''
                     }
                 }

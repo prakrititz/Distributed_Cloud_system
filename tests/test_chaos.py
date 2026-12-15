@@ -287,7 +287,7 @@ def test_the_rollback_uses_rollout_undo_on_what_runs_the_failed_version():
     text = read("ansible", "rollback.yml")
     undo = next(t for t in p["tasks"] if t["name"].startswith("Undo the rollout"))
     assert undo["ansible.builtin.command"]["argv"][3:5] == ["rollout", "undo"]
-    assert undo["loop"] == "{{ rollback_workloads }}"
+    assert undo["loop"] == "{{ rollback_workloads | default([]) }}"
     assert "== rollback_bad_tag" in text
     assert "kind: \"{{ item }}\"" in text and "[Deployment, StatefulSet]" in text
 

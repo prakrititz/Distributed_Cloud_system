@@ -16,14 +16,20 @@
     rollback_repo_root: "{{ playbook_dir | dirname }}"
     rollback_state_file: "{{ rollback_repo_root }}/.deploy/deployed.json"
     rollback_deployed: "{{ lookup('ansible.builtin.file', rollback_state_file) | from_json }}"
-    rollback_bad_tag: "{{ rollback_deployed.image_tag }}"
-    rollback_good_tag: "{{ rollback_deployed.previous_image_tag }}"
     rollback_namespace: object-store
-    rollback_reason: the chaos gate failed
+    rollback_reason: >-
+      the chaos gate failed{{ (' in build ' ~ lookup('ansible.builtin.env', 'BUILD_NUMBER')) if lookup('ansible.builtin.env', 'BUILD_NUMBER') else '' }}
     rollback_timeout: 600
   environment:
     PATH: "{{ lookup('ansible.builtin.env', 'PATH') }}:/usr/local/bin:/snap/bin"
   tasks:
+    # once: the file is rewritten below
+    - name: Read what was deployed last
+      ansible.builtin.set_fact:
+        rollback_bad_tag: "{{ rollback_deployed.image_tag }}"
+        rollback_good_tag: "{{ rollback_deployed.previous_image_tag }}"
+        rollback_url: "{{ rollback_deployed.url }}"
+
     - name: Check there is a version to go back to
       ansible.builtin.assert:
         that:
@@ -49,40 +55,39 @@
         label: "{{ item.0.item | lower }}/{{ item.1.metadata.name }}"
       when: (item.1.spec.template.spec.containers[0].image.split(':') | last) == rollback_bad_tag
 
-    - name: Check that something runs it
-      ansible.builtin.assert:
-        that: rollback_workloads | default([]) | length > 0
-        fail_msg: "Nothing runs {{ rollback_bad_tag }}: nothing to roll back"
-        quiet: true
-
     - name: Undo the rollout, back to {{ rollback_good_tag }}
       ansible.builtin.command:
         argv: [kubectl, -n, "{{ rollback_namespace }}", rollout, undo, "{{ item }}"]
-      loop: "{{ rollback_workloads }}"
+      loop: "{{ rollback_workloads | default([]) }}"
       changed_when: true
 
     - name: Wait until each one has rolled back
       ansible.builtin.command:
         argv: [kubectl, -n, "{{ rollback_namespace }}", rollout, status, "{{ item }}", "--timeout={{ rollback_timeout }}s"]
-      loop: "{{ rollback_workloads }}"
+      loop: "{{ rollback_workloads | default([]) }}"
       changed_when: false
 
-    - name: Read their images again
+    # all of them, not only those undone: a rollback that was cut short and is
+    # run again finishes the job
+    - name: Read the images again
       kubernetes.core.k8s_info:
-        kind: "{{ item.split('/') | first }}"
-        name: "{{ item.split('/') | last }}"
+        kind: "{{ item }}"
         namespace: "{{ rollback_namespace }}"
-      loop: "{{ rollback_workloads }}"
+        label_selectors:
+          - app.kubernetes.io/part-of=object-store
+      loop: [Deployment, StatefulSet]
       register: rollback_after
 
-    - name: Check that each one is back at {{ rollback_good_tag }}
+    - name: Check that every workload is back at {{ rollback_good_tag }}
       ansible.builtin.assert:
         that: rollback_still_wrong | length == 0
-        fail_msg: "Not back at {{ rollback_good_tag }}: {{ rollback_still_wrong }}"
-        success_msg: "{{ rollback_workloads | join(', ') }} back at {{ rollback_good_tag }}"
+        fail_msg: "Not at {{ rollback_good_tag }}: {{ rollback_still_wrong }}"
+        success_msg: >-
+          {{ (rollback_workloads | default([]) | join(', ')) or 'nothing ran ' ~ rollback_bad_tag ~ ' any more;' }}
+          every workload at {{ rollback_good_tag }}
       vars:
         rollback_still_wrong: >-
-          {{ rollback_after.results | map(attribute='resources') | map('first')
+          {{ rollback_after.results | map(attribute='resources') | flatten
              | map(attribute='spec.template.spec.containers') | map('first') | map(attribute='image')
              | reject('match', '.*:' ~ rollback_good_tag ~ '$') | list }}
 
@@ -100,7 +105,7 @@
           {{ {'image_tag': rollback_good_tag,
               'previous_image_tag': rollback_bad_tag,
               'rolled_back_from': rollback_bad_tag,
-              'url': rollback_deployed.url} | to_nice_json }}
+              'url': rollback_url} | to_nice_json }}
         mode: "0644"
 
     - name: Mark the rollback in Kibana
